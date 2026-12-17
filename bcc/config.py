@@ -75,6 +75,24 @@ def reject_private_data(value, depth=0):
             reject_private_data(child, depth + 1)
 
 
+# Veles-style GRID: a price range split into levels, one buy/sell cycle per
+# level. "classic" keeps the older anchor grid unchanged for existing bots.
+GRID_VELES_DEFAULTS = dict(
+    mode="classic",
+    range_mode="price",      # "price": lower/upper; "percent": from entry price
+    lower=0.0,
+    upper=0.0,
+    lower_pct=5.0,
+    upper_pct=5.0,
+    level_mode="count",      # "count": levels orders; "step": step_pct apart
+    step_pct=0.5,
+    deposit_usdt=100.0,
+    entry=None,              # optional entry filters; None starts at once
+    exit_signal=None,        # optional exit-by-signal filters
+    exit_action="stop",      # "stop" the bot or "continue" with a new deal
+)
+
+
 def normalize_config(cfg):
     cfg = deepcopy(cfg)
     if isinstance(cfg, dict):
@@ -89,11 +107,37 @@ def normalize_config(cfg):
         cfg["settings"].setdefault("allocation_usdt", 25.0)
         if isinstance(cfg["settings"].get("stop"), dict):
             cfg["settings"]["stop"].setdefault("stop_after", False)
+    if isinstance(cfg, dict) and isinstance(cfg.get("grid"), dict):
+        for k, v in GRID_VELES_DEFAULTS.items():
+            cfg["grid"].setdefault(k, deepcopy(v))
     if isinstance(cfg, dict) and cfg.get("strategy") == "POLYMARKET":
         if isinstance(cfg.get("polymarket"), dict):
             cfg["polymarket"].setdefault("indicator_filter", None)
         _upgrade_poly_config(cfg)
     return cfg
+
+
+def validate_veles_grid(g):
+    if g["range_mode"] not in ("price", "percent"):
+        raise ValueError("Уровни GRID: цена или проценты от цены")
+    if g["level_mode"] not in ("count", "step"):
+        raise ValueError("Сетка GRID: число ордеров или шаг")
+    if g["exit_action"] not in ("stop", "continue"):
+        raise ValueError("Выход по сигналу GRID: остановить или продолжить")
+    number(g["deposit_usdt"], 0.01, 1e9, "deposit_usdt")
+    if g["range_mode"] == "price":
+        number(g["lower"], 1e-12, 1e12, "lower")
+        number(g["upper"], 1e-12, 1e12, "upper")
+        if g["upper"] <= g["lower"]:
+            raise ValueError("Верхняя граница GRID должна быть выше нижней")
+    else:
+        number(g["lower_pct"], 0.001, 99.9, "lower_pct")
+        number(g["upper_pct"], 0.001, 1000, "upper_pct")
+    if g["level_mode"] == "step":
+        number(g["step_pct"], 0.01, 100, "step_pct")
+    for k in ("entry", "exit_signal"):
+        if g[k] is not None:
+            validate_group(g[k])
 
 
 def number(v, lo, hi, label, integer=False):
@@ -217,6 +261,7 @@ def defaults(strategy="VELES"):
             stop_loss_pct=3.0,
             side="LONG",
             order_usdt=20.0,
+            **GRID_VELES_DEFAULTS,
         ),
         pump=dict(
             window_minutes=3,
@@ -871,10 +916,16 @@ def validate(cfg):
         ("order_usdt", 0.01, 1e9, False),
     ]:
         number(g[k], lo, hi, k, i)
-    if g["side"] not in ("LONG", "SHORT"):
+    veles_grid = g.get("mode", "classic")
+    if veles_grid not in ("classic", "veles"):
+        raise ValueError("Режим GRID")
+    if g["side"] not in (("LONG", "SHORT", "NEUTRAL") if veles_grid == "veles"
+                         else ("LONG", "SHORT")):
         raise ValueError("Направление GRID")
-    if g["spacing_pct"] * (g["levels"] - 1) >= 100:
+    if veles_grid == "classic" and g["spacing_pct"] * (g["levels"] - 1) >= 100:
         raise ValueError("Уровни GRID должны оставаться выше нуля")
+    if veles_grid == "veles":
+        validate_veles_grid(g)
     p = cfg["pump"]
     for k, lo, hi in [
         ("window_minutes", 1, 30),

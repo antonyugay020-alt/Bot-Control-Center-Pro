@@ -11,6 +11,7 @@ from .margin import (MODEL, MarginUnavailable, entry_reason, margin_status,
 from .liquidation import is_liquidating, status as liquidation_status
 from .shared_risk import allocation_reason
 from .control import deal_slot_reason
+from . import veles_grid
 from .trading import (
     add_order,
     available_margin,
@@ -647,6 +648,9 @@ class Grid:
         g = merge(
             cfg["grid"], cfg["coin_overrides"].get(symbol, {}).get("parameters", {})
         )
+        if g.get("mode") == "veles":
+            return veles_grid.process(cfg, state, events, symbol, bars, bid, ask,
+                                      now_ms, settings, g, record_completed_exit)
         side = g["side"]
         sign = 1 if side == "LONG" else -1
         runtime = state["strategy"].setdefault(symbol, {})

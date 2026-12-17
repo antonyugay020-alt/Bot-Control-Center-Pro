@@ -137,3 +137,45 @@ def single_order(**kw):
     offset = kw.pop("first_offset_pct", 0.0)
     return veles_dca(order_mode="custom", custom_orders=[(offset, 100.0)], orders=1,
                      **kw)
+
+
+def veles_grid(*, name, pair, side="LONG", deposit=100.0, leverage=1.0,
+               margin_mode="CROSS", entry=None, exit_signal=None,
+               exit_action="stop", lower=None, upper=None, lower_pct=None,
+               upper_pct=None, orders=None, step_pct=None,
+               fee_rate=0.0006, slippage_pct=0.02):
+    """Return a validated BCC PAPER config for one Veles GRID bot.
+
+    The range is either absolute (``lower``/``upper``) or in percent from the
+    entry price (``lower_pct``/``upper_pct``). Give either ``orders`` (number
+    of grid steps) or ``step_pct``. ``side`` is LONG, SHORT or NEUTRAL.
+    ``exit_action`` = "stop" or "continue" after the exit signal.
+    """
+    pair = pair if pair.endswith("USDT") else pair + "USDT"
+    if (orders is None) == (step_pct is None):
+        raise ValueError("GRID: укажите число ордеров или шаг, одно из двух")
+    by_price = lower is not None or upper is not None
+    if by_price == (lower_pct is not None or upper_pct is not None):
+        raise ValueError("GRID: укажите границы ценой или процентами, одно из двух")
+    cfg = defaults("GRID")
+    cfg.update(name=name, symbols=[pair], capital=float(deposit), coin_overrides={})
+    cfg["settings"].update(leverage=float(leverage), margin_mode=margin_mode,
+                           allocation_mode="percent", allocation_pct=100.0,
+                           fee_rate=fee_rate, slippage_pct=slippage_pct,
+                           daily_loss_pct=100.0, stop_after_cycle=False)
+    g = cfg["grid"]
+    g.update(mode="veles", side=side.upper(), deposit_usdt=float(deposit),
+             range_mode="price" if by_price else "percent",
+             level_mode="count" if orders is not None else "step",
+             entry=deepcopy(entry), exit_signal=deepcopy(exit_signal),
+             exit_action=exit_action)
+    if by_price:
+        g.update(lower=float(lower), upper=float(upper))
+    else:
+        g.update(lower_pct=float(lower_pct), upper_pct=float(upper_pct))
+    if orders is not None:
+        g["levels"] = int(orders)
+    else:
+        g["step_pct"] = float(step_pct)
+    validate(cfg)
+    return cfg
