@@ -5,7 +5,7 @@ import uuid
 from copy import deepcopy
 from decimal import Decimal
 
-from .control import deal_closed
+from .control import deal_closed, deal_slot_reason
 from .execution import ExecutionRejected, PaperExecutor, floor_quantity
 from .market_clock import market_now, quote_is_recent
 from .margin import (
@@ -271,6 +271,10 @@ def enter(
         return False, BLOCKED
     if state["strategy"].get("draining") and not existing_grid:
         return False, "Бот завершает текущие сделки; новые входы отключены"
+    if not existing_grid:
+        slot = deal_slot_reason(state)
+        if slot:
+            return False, slot
     if key in state["positions"]:
         return False, "Позиция уже открыта"
     # Defend the low-level executor even if a caller bypasses config validation.

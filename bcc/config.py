@@ -79,6 +79,9 @@ def normalize_config(cfg):
     cfg = deepcopy(cfg)
     if isinstance(cfg, dict):
         cfg.setdefault("stop_after_deals", False)
+        # Veles-style bot limits; absent on older bots means "no limit".
+        cfg.setdefault("deal_limit", None)
+        cfg.setdefault("max_active_deals", None)
     if isinstance(cfg, dict) and isinstance(cfg.get("settings"), dict):
         cfg["settings"].setdefault("reinvest_pct", 20.0)
         # Legacy PAPER bots preserve percent sizing unless explicitly edited.
@@ -149,6 +152,10 @@ def defaults(strategy="VELES"):
         capital=500.0,
         reinvest=False,
         stop_after_deals=False,
+        # Veles: "Остановить бота после N сделок" (None = off).
+        deal_limit=None,
+        # Veles multipair: one deal at a time across all pairs = 1 (None = off).
+        max_active_deals=None,
         settings=dict(
             leverage=3.0,
             margin_mode="CROSS",
@@ -640,6 +647,8 @@ def validate_group(g, depth=0):
         raise ValueError("Требуется хотя бы один фильтр или группа; до 32 фильтров")
     if not isinstance(g.get("groups", []), list) or len(g.get("groups", [])) > 8:
         raise ValueError("Не более восьми групп")
+    if type(g.get("hold", False)) is not bool:
+        raise ValueError("Удержание сигнала: ожидается переключатель")
     for child in g.get("groups", []):
         validate_group(child, depth + 1)
     for c in g["conditions"]:
@@ -663,6 +672,8 @@ def validate_group(g, depth=0):
             raise ValueError("Выход индикатора")
         validate_params(c["indicator"], c.get("params", {}))
         number(c.get("shift", 0), 0, 500, "Сдвиг", True)
+        if type(c.get("reverse", False)) is not bool:
+            raise ValueError("Обратный сигнал: ожидается переключатель")
         if c["reference"] == "indicator":
             if c.get("reference_indicator", c["indicator"]) not in CATALOG:
                 raise ValueError("Второй индикатор")
@@ -710,6 +721,10 @@ def validate(cfg):
         raise ValueError("Реинвестирование")
     if type(cfg.get("stop_after_deals")) is not bool:
         raise ValueError("Завершение после сделок")
+    if cfg.get("deal_limit") is not None:
+        number(cfg["deal_limit"], 1, 100000, "Остановить бота после N сделок", True)
+    if cfg.get("max_active_deals") is not None:
+        number(cfg["max_active_deals"], 1, 1000, "Одновременных сделок", True)
     symbols = cfg.get("symbols")
     # Symbol count is a resource/admission problem, not a strategy schema
     # limit. Actual exchange inventory, fair scheduling and source freshness
@@ -777,6 +792,14 @@ def validate(cfg):
             or type(sec.get("enabled")) is not bool
         ):
             raise ValueError("Направление секции")
+        if sec.get("entry_mode", "filters") not in ("filters", "immediate"):
+            raise ValueError("Условия открытия сделки: фильтры или сразу")
+        if sec.get("entry_mode") == "immediate":
+            if cfg["strategy"] != "VELES":
+                raise ValueError("Вход без условий доступен только в VELES")
+            if len(symbols) != 1:
+                # Veles: a multipair bot must have entry filters.
+                raise ValueError("Мультипарному боту нужны условия открытия сделки")
         validate_group(sec["entry"])
         validate_group(sec["exit"])
         validate_position_settings(

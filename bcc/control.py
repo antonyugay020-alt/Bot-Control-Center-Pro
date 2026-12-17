@@ -34,15 +34,54 @@ def stop_requested(folder, token):
 def arm_run(state, cfg):
     control = state["strategy"]
     control["finish_on_close"] = cfg.get("stop_after_deals", False)
+    # Veles "Остановить бота после N сделок": counted from the moment the
+    # limit is set; a deal already open then counts as the first one.
+    limit = cfg.get("deal_limit")
+    idle = not state["positions"] and not state["pending"]
+    if (limit != control.get("deal_limit")
+            or (control.get("deal_limit_reached") and idle)):
+        # A new limit, or a new launch after the bot stopped on its limit,
+        # starts a new series of N deals.
+        control["deal_limit"] = limit
+        control["deals_counted"] = 0
+        control["deal_limit_reached"] = False
+    if limit is None:
+        control.pop("deals_counted", None)
+    control["max_active_deals"] = cfg.get("max_active_deals")
+    reached = limit is not None and control.get("deals_counted", 0) >= limit
     control["draining"] = bool(
-        (control.get("draining") or control["finish_on_close"])
+        (control.get("draining") or control["finish_on_close"] or reached)
         and (state["positions"] or state["pending"])
     )
+    control["deal_limit_reached"] = reached
 
 
 def deal_closed(state):
-    if state["strategy"].get("finish_on_close"):
-        state["strategy"]["draining"] = True
+    control = state["strategy"]
+    if control.get("deal_limit") is not None:
+        control["deals_counted"] = control.get("deals_counted", 0) + 1
+        if control["deals_counted"] >= control["deal_limit"]:
+            control["deal_limit_reached"] = True
+            control["draining"] = True
+    if control.get("finish_on_close"):
+        control["draining"] = True
+
+
+def deal_slot_reason(state):
+    """Why a NEW deal may not start now (Veles bot-level limits), or None.
+
+    A pending first limit order is a deal in progress, as on Veles.
+    """
+    control = state["strategy"]
+    active = len(state["positions"]) + len(state["pending"])
+    limit = control.get("deal_limit")
+    if limit is not None and control.get("deals_counted", 0) + active >= limit:
+        return f"Лимит сделок бота: {limit}"
+    most = control.get("max_active_deals")
+    if most is not None and active >= most:
+        return ("Мультипарный бот: идёт сделка по другой паре" if most == 1
+                else f"Открыто сделок: {active} из {most}")
+    return None
 
 
 def claim_command(folder, filename):
