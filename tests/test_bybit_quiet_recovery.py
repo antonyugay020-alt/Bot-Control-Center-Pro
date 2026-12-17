@@ -59,11 +59,15 @@ def test_quiet_mark_recovery_requests_new_snapshot_without_renewing_old_evidence
         assert stream.mark('ADAUSDT')[1] == pytest.approx(c[0])
 
 
-def test_stale_side_recovers_on_next_partial_delta_without_new_snapshot():
+def test_partial_delta_confirms_untouched_side_while_socket_is_live():
     c, _, stream, gen = setup()
     assert feed(stream, gen, c[0], 'snapshot', bid1Price='.4', ask1Price='.41')
     advance(c, 2.1)
-    assert not feed(stream, gen, c[0], bid1Price='.401')
+    # Bybit sends only changed fields, so the omitted ask is unchanged.
+    assert feed(stream, gen, c[0], bid1Price='.401')
+    assert stream.quote('ADAUSDT')[:2] == (.401, .41)
+    advance(c, 2.1)
+    # Socket silence expires everything; nothing is carried forward.
     with pytest.raises(StreamUnavailable):
         stream.quote('ADAUSDT')
     advance(c, .1)
@@ -83,14 +87,13 @@ def test_newer_quote_does_not_discard_independently_ordered_mark():
     assert not feed(stream, gen, c[0] - 1.6, markPrice='.406')
 
 
-def test_mark_only_delta_not_suppressed_by_expired_other_quote_side():
+def test_mark_delta_keeps_quote_while_socket_is_live():
     c, _, stream, gen = setup()
     assert feed(stream, gen, c[0], 'snapshot', bid1Price='.4', ask1Price='.41')
     advance(c, 2.1)
     assert feed(stream, gen, c[0], bid1Price='.401', markPrice='.405')
     assert stream.mark('ADAUSDT')[0] == .405
-    with pytest.raises(StreamUnavailable):
-        stream.quote('ADAUSDT')
+    assert stream.quote('ADAUSDT')[:2] == (.401, .41)
 
 
 def test_failed_recovery_closes_owned_socket_and_revokes_generation():
@@ -105,15 +108,25 @@ def test_failed_recovery_closes_owned_socket_and_revokes_generation():
     assert not feed(stream, gen, c[0], markPrice='.405')
 
 
-def test_fresh_mark_does_not_hide_expiring_bid_ask_from_snapshot_recovery():
+def test_fresh_mark_does_not_hide_long_silent_bid_ask_from_snapshot_recovery():
     c, socket, stream, gen = setup()
     advance(c, 3)
     assert feed(stream, gen, c[0], 'snapshot', bid1Price='.4', ask1Price='.41', markPrice='.405')
-    advance(c, 1.1)
-    assert feed(stream, gen, c[0], markPrice='.406')
+    for step in range(20):
+        advance(c, 1.01)
+        assert feed(stream, gen, c[0], markPrice=f'.4{step:02d}')
+    # bid/ask are confirmed by the live socket but their own evidence is
+    # now older than the refresh horizon: a real snapshot is requested.
     assert stream.refresh_stale_marks(['ADAUSDT']) == 1
     assert len(socket.sent) == 2
-    assert stream.mark('ADAUSDT')[0] == .406
+    assert stream.mark('ADAUSDT')[0] == .419
+    # During the resubscribe nothing is confirmed by other frames.
+    advance(c, 2.1)
+    assert feed(stream, gen, c[0], markPrice='.42')
+    with pytest.raises(StreamUnavailable):
+        stream.quote('ADAUSDT')
+    assert feed(stream, gen, c[0], 'snapshot', bid1Price='.4', ask1Price='.41', markPrice='.42')
+    assert stream.quote('ADAUSDT')[:2] == (.4, .41)
 
 
 def test_initial_grace_and_recovery_batching_remain_bounded_for_fleet():
@@ -173,12 +186,16 @@ def test_independent_quiet_mark_recovers_through_real_hub_sqlite(tmp_path, monke
         monkeypatch.setattr(reader.session, 'get', forbidden)
         assert reader._ws_position_mark('ADAUSDT')['bid'] == .405
         advance(c, 2.1)
-        # Updated bid plus real mark; the independent untouched ask expired.
+        # Updated bid plus real mark; the untouched ask is unchanged on the
+        # same live socket and stays served from WS, never from REST.
         assert feed(stream, gen, c[0], bid1Price='.401', markPrice='.406')
         assert hub.publish_ws_event('tickers', 'ADAUSDT')
         assert reader._ws_position_mark('ADAUSDT')['bid'] == .406
-        with pytest.raises(DataUnavailable, match='WebSocket'):
-            reader.get(url, params)
+        row = reader.get(url, params)['result']['list'][0]
+        assert (float(row['bid1Price']), float(row['ask1Price'])) == (.401, .41)
+        advance(c, 2.5)
+        # Socket silence: the producer refuses to publish the old evidence.
+        assert not hub.publish_ws_event('tickers', 'ADAUSDT')
         stream.disconnect()
         assert not hub.publish_ws_event('tickers', 'ADAUSDT')
         gen = stream.connect()

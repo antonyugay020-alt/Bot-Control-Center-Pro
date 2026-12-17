@@ -20,6 +20,23 @@ class StreamUnavailable(RuntimeError):
     pass
 
 
+# Bybit pushes a ticker delta only for fields that CHANGED. Silence on one
+# topic is therefore "unchanged", not "lost", while the same ordered socket
+# keeps delivering frames. A later frame for any topic on that socket proves
+# the earlier changes were delivered; a small lag margin covers the exchange's
+# per-topic push batching. Without this rule every quiet coin expired after
+# two seconds and the fleet spent its WS/REST budget re-requesting snapshots,
+# which is how prices and candles went missing with many bots.
+QUIET_CONFIRM_LAG_MS = 300
+# A field silent longer than this needs a genuine new frame (resnapshot).
+QUIET_MAX_SILENCE = 60.0
+# Ask for that resnapshot well before the confirmation ends.
+QUIET_REFRESH_AFTER = 15.0
+# Re-publish quiet confirmed symbols so the shared cache does not expire them.
+QUIET_NOTIFY_INTERVAL = .75
+QUIET_SWEEP_INTERVAL = .25
+
+
 from .ws_symbols import USDT_SYMBOL as _SYMBOL
 
 
@@ -83,6 +100,62 @@ class BybitQuoteStream:
         self._connections_opened = 0
         self._socket = None
         self._stop = threading.Event()
+        # (exchange ms, monotonic, generation) of the newest valid frame.
+        self._liveness = None
+        self._notified = {}
+        # A topic being re-subscribed is briefly NOT receiving deltas. Other
+        # topics confirm it only up to the moment the resubscribe began
+        # (symbol -> liveness at that moment); afterwards it ages normally
+        # until its own new snapshot arrives.
+        self._resubscribed = {}
+        self._next_quiet_sweep = 0.0
+        self._quiet_confirmations = 0
+        self._quiet_notifications = 0
+
+    def _confirm(self, symbol, exchange_ms, received_mono, generation, now):
+        """Advance an unchanged field to the socket's proven delivery time.
+
+        The reserve/recovery lane (mark_only_recovery) churns subscriptions by
+        design and keeps the strict own-frame rule.
+        """
+        live = self._resubscribed.get(symbol, self._liveness)
+        if (self._mark_only_recovery
+                or live is None or live[2] != generation or generation != self._generation
+                or not self._connected or not 0 <= now - received_mono <= QUIET_MAX_SILENCE):
+            return exchange_ms, received_mono
+        return max(exchange_ms, live[0] - QUIET_CONFIRM_LAG_MS), max(received_mono, live[1])
+
+    def _emit_quiet(self, symbols):
+        if self.on_update is None:
+            return
+        for symbol in symbols:
+            try:
+                self.on_update("tickers", symbol)
+            except Exception:
+                pass
+
+    def _quiet_due(self, now, current=None):
+        """Symbols whose unchanged values must be re-published now (locked).
+
+        The symbol of the frame being ingested is skipped: it notifies on its
+        own change, otherwise the next sweep picks it up.
+        """
+        if now < self._next_quiet_sweep or self._liveness is None:
+            return ()
+        self._next_quiet_sweep = now + QUIET_SWEEP_INTERVAL
+        due = []
+        for symbol in self._subscriptions:
+            if symbol == current or now - self._notified.get(symbol, -math.inf) < QUIET_NOTIFY_INTERVAL:
+                continue
+            row = self._marks.get(symbol)
+            q = self._quotes.get(symbol)
+            if ((row is None or row[3] != self._generation)
+                    and (q is None or q.generation != self._generation)):
+                continue
+            self._notified[symbol] = now
+            due.append(symbol)
+        self._quiet_notifications += len(due)
+        return tuple(due)
 
     def sync_symbols(self, symbols):
         from .ws_dispatch import synchronize_bybit_symbols
@@ -151,6 +224,9 @@ class BybitQuoteStream:
             self._mark_refresh_due.clear()
             self._snapshot_recovery.clear()
             self._refresh_backlog = 0
+            self._liveness = None
+            self._notified.clear()
+            self._resubscribed.clear()
 
     def connect(self, socket=None):
         with self._lock:
@@ -166,6 +242,9 @@ class BybitQuoteStream:
             self._mark_refresh_due.clear()
             self._snapshot_recovery.clear()
             self._refresh_backlog = 0
+            self._liveness = None
+            self._notified.clear()
+            self._resubscribed.clear()
             for symbol in self._subscriptions:
                 self._mark_refresh_due[symbol] = self._mono() + (SNAPSHOT_RESPONSE_TIMEOUT if self._mark_only_recovery else 3.0)
             return self._generation
@@ -211,6 +290,18 @@ class BybitQuoteStream:
                     if self._connected and generation == self._generation:
                         self._marks.pop(symbol, None)
                 return False
+        quiet = ()
+        with self._lock:
+            if (self._connected and generation == self._generation
+                    and symbol in self._subscriptions):
+                live = self._liveness
+                if live is None or live[2] != generation or ts > live[0]:
+                    self._liveness = (ts, self._mono(), generation)
+                if kind == "snapshot":
+                    self._resubscribed.pop(symbol, None)
+                quiet = self._quiet_due(self._mono(), symbol)
+        if quiet:
+            self._emit_quiet(quiet)
         if not incoming and mark is None:
             return False
         with self._lock:
@@ -264,11 +355,15 @@ class BybitQuoteStream:
                             bid_ms, ask_ms, bid_mono, ask_mono,
                         )
                         self._verified_quote_events += 1
+                        # The untouched side counts as current when the same
+                        # live socket confirms it (see QUIET_CONFIRM_LAG_MS).
+                        c_bid_ms, c_bid_mono = self._confirm(symbol, bid_ms, bid_mono, generation, now)
+                        c_ask_ms, c_ask_mono = self._confirm(symbol, ask_ms, ask_mono, generation, now)
                         changed = changed or (
-                            0 <= now - bid_mono <= self._max_age
-                            and 0 <= now - ask_mono <= self._max_age
-                            and -5 <= self._wall() - bid_ms / 1000 <= self._max_age
-                            and -5 <= self._wall() - ask_ms / 1000 <= self._max_age
+                            0 <= now - c_bid_mono <= self._max_age
+                            and 0 <= now - c_ask_mono <= self._max_age
+                            and -5 <= self._wall() - c_bid_ms / 1000 <= self._max_age
+                            and -5 <= self._wall() - c_ask_ms / 1000 <= self._max_age
                         )
             if (not self._mark_only_recovery and kind == "snapshot"
                     and mark is not None and set(incoming) == {"bid1Price", "ask1Price"}):
@@ -281,6 +376,7 @@ class BybitQuoteStream:
                     self._snapshot_recovery.observe_snapshot(symbol, (ts, ts, ts))
             if not changed:
                 return False
+            self._notified[symbol] = self._mono()
         if self.on_update is not None:
             try:
                 self.on_update("tickers", symbol)
@@ -340,17 +436,27 @@ class BybitQuoteStream:
                 priority = symbol in self._priority_symbols
                 lead_age = self._max_age / (4 if priority else 2)
                 row = self._marks.get(symbol)
-                fresh = (row is not None and row[3] == self._generation
-                         and 0 <= now - row[2] < lead_age
-                         and -5 <= wall - row[1] / 1000 < lead_age)
+                fresh = False
+                if row is not None and row[3] == self._generation:
+                    # A quiet but socket-confirmed value is fresh until its
+                    # own silence approaches QUIET_MAX_SILENCE.
+                    at, seen = self._confirm(symbol, row[1], row[2], row[3], now)
+                    fresh = (0 <= now - seen < lead_age
+                             and -5 <= wall - at / 1000 < lead_age
+                             and now - row[2] < QUIET_REFRESH_AFTER)
                 quote = self._quotes.get(symbol)
-                quote_fresh = (
-                    quote is not None and quote.generation == self._generation
-                    and 0 <= now - quote.bid_received_monotonic < lead_age
-                    and 0 <= now - quote.ask_received_monotonic < lead_age
-                    and -5 <= wall - quote.bid_exchange_ms / 1000 < lead_age
-                    and -5 <= wall - quote.ask_exchange_ms / 1000 < lead_age
-                )
+                quote_fresh = False
+                if quote is not None and quote.generation == self._generation:
+                    bid_at, bid_seen = self._confirm(symbol, quote.bid_exchange_ms,
+                        quote.bid_received_monotonic, quote.generation, now)
+                    ask_at, ask_seen = self._confirm(symbol, quote.ask_exchange_ms,
+                        quote.ask_received_monotonic, quote.generation, now)
+                    quote_fresh = (
+                        0 <= now - bid_seen < lead_age and 0 <= now - ask_seen < lead_age
+                        and -5 <= wall - bid_at / 1000 < lead_age
+                        and -5 <= wall - ask_at / 1000 < lead_age
+                        and now - min(quote.bid_received_monotonic,
+                                      quote.ask_received_monotonic) < QUIET_REFRESH_AFTER)
                 if self._wire_refresh_pending(symbol) or self._snapshot_recovery.waiting(symbol, now):
                     continue
                 if (fresh and (self._mark_only_recovery or quote_fresh)) or now < self._mark_refresh_due.get(symbol, 0):
@@ -364,6 +470,8 @@ class BybitQuoteStream:
                     stamps += (quote.bid_exchange_ms if quote is not None else -1,
                                quote.ask_exchange_ms if quote is not None else -1)
                 self._snapshot_recovery.begin(symbol, now, stamps)
+                if self._liveness is not None and self._liveness[2] == self._generation:
+                    self._resubscribed.setdefault(symbol, self._liveness)
                 background_selected += int(not priority)
                 self._mark_refresh_due[symbol] = now + (.5 if priority else 1.)
             self._refresh_backlog = deferred
@@ -393,6 +501,7 @@ class BybitQuoteStream:
                         snapshot_topics_requested=self._refresh_topics_sent,
                         snapshot_batches_requested=self._refresh_batches_sent,
                         snapshot_send_failures=self._refresh_send_failures,
+                        quiet_notifications=self._quiet_notifications,
                         connections_opened=self._connections_opened,
                         **self._snapshot_recovery.stats())
 
@@ -426,8 +535,10 @@ class BybitQuoteStream:
             row = self._marks.get(symbol)
             if not self._connected or row is None or row[3] != self._generation:
                 raise StreamUnavailable("Bybit WebSocket mark-price absent")
-            price, exchange_ms, received_mono, _ = row
+            price, exchange_ms, received_mono, generation = row
             now = self._mono()
+            exchange_ms, received_mono = self._confirm(
+                symbol, exchange_ms, received_mono, generation, now)
             if (not 0 <= now - received_mono <= self._max_age
                     or not -5 <= self._wall() - exchange_ms / 1000 <= self._max_age):
                 raise StreamUnavailable("Bybit WebSocket mark-price stale")
@@ -438,16 +549,20 @@ class BybitQuoteStream:
             q = self._quotes.get(symbol)
             now = self._mono()
             wall = self._wall()
-            if (not self._connected or q is None or
-                    q.generation != self._generation or
-                    not 0 <= now - q.bid_received_monotonic <= self._max_age or
-                    not 0 <= now - q.ask_received_monotonic <= self._max_age or
-                    not -5 <= wall - q.bid_exchange_ms / 1000 <= self._max_age or
-                    not -5 <= wall - q.ask_exchange_ms / 1000 <= self._max_age):
+            if not self._connected or q is None or q.generation != self._generation:
                 raise StreamUnavailable("Bybit WebSocket quote absent or stale")
-            # Conservative exchange time: one-sided delta does not refresh
-            # the timestamp of the unmodified executable quote side.
-            return q.bid, q.ask, min(q.bid_exchange_ms, q.ask_exchange_ms) / 1000
+            bid_ms, bid_mono = self._confirm(symbol, q.bid_exchange_ms, q.bid_received_monotonic,
+                                             q.generation, now)
+            ask_ms, ask_mono = self._confirm(symbol, q.ask_exchange_ms, q.ask_received_monotonic,
+                                             q.generation, now)
+            if (not 0 <= now - bid_mono <= self._max_age or
+                    not 0 <= now - ask_mono <= self._max_age or
+                    not -5 <= wall - bid_ms / 1000 <= self._max_age or
+                    not -5 <= wall - ask_ms / 1000 <= self._max_age):
+                raise StreamUnavailable("Bybit WebSocket quote absent or stale")
+            # Conservative exchange time: the older of the two sides' proven
+            # delivery times (own frame or same-socket confirmation).
+            return q.bid, q.ask, min(bid_ms, ask_ms) / 1000
 
     def _reject_wire(self, socket, generation):
         # Legacy explicit-field transport ignores malformed frames.
@@ -540,6 +655,9 @@ class MaintainedQuoteStream(BybitQuoteStream):
         self._notify = on_update
         self._maintained = MaintainedMarks(age_bounds=book_age_bounds,
             monotonic=self._mono, utc_upper=latest_now)
+
+    def _emit_quiet(self, symbols):
+        self._notify_symbols(symbols)
 
     def _notify_symbols(self, symbols):
         if self._notify is not None:

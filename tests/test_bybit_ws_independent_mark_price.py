@@ -31,7 +31,7 @@ def feed(stream, clock, generation, kind, **fields):
     }, generation=generation)
 
 
-def test_mark_only_delta_refreshes_real_exchange_mark_but_not_bid_ask():
+def test_mark_only_delta_confirms_unchanged_bid_ask_on_live_socket():
     c = Clock()
     stream = BybitQuoteStream(
         max_age=2, wall=lambda: c.wall, monotonic=lambda: c.mono
@@ -49,9 +49,17 @@ def test_mark_only_delta_refreshes_real_exchange_mark_but_not_bid_ask():
     assert stream.mark("BTCUSDT")[0] == 100.7
     c.wall += .6
     c.mono += .6
+    # Bybit deltas carry only changed fields: on the same live socket the
+    # untouched bid/ask are confirmed unchanged, not expired.
+    assert stream.quote("BTCUSDT")[:2] == (100, 101)
+    assert stream.mark("BTCUSDT")[0] == 100.7
+    # Silence on the whole socket still expires every field.
+    c.wall += 2.1
+    c.mono += 2.1
     with pytest.raises(StreamUnavailable):
         stream.quote("BTCUSDT")
-    assert stream.mark("BTCUSDT")[0] == 100.7
+    with pytest.raises(StreamUnavailable):
+        stream.mark("BTCUSDT")
     stream.disconnect()
     with pytest.raises(StreamUnavailable):
         stream.mark("BTCUSDT")
@@ -100,10 +108,16 @@ def test_verified_ws_mark_only_hub_snapshot_reaches_risk_reader_without_rest(tmp
             assert hub.publish_ws_event("tickers", "BTCUSDT")
             updated = reader._ws_position_mark("BTCUSDT")
             assert updated["bid"] == updated["ask"] == 100.7
-            # Calling the generic executable quote reader is *not* authorized
-            # by a mark-only record.
-            with pytest.raises(DataUnavailable, match="WebSocket"):
-                reader.get(TICKER, PARAMS)
+            # A mark-only delta on the same live socket means bid/ask did not
+            # change, so the executable quote stays served from WS.
+            quote = reader.get(TICKER, PARAMS)
+            assert quote["_bcc_ws_quote"] is True
+            row = quote["result"]["list"][0]
+            assert (float(row["bid1Price"]), float(row["ask1Price"])) == (100, 101)
+            # Without further frames the socket evidence ages out.
+            c.wall += 2.5
+            c.mono += 2.5
+            assert not hub.publish_ws_event("tickers", "BTCUSDT")
         finally:
             reader.close()
     finally:
