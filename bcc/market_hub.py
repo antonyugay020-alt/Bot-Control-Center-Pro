@@ -728,11 +728,19 @@ class HubRegistry:
             # row queued behind a backlog of overdue scanner candles and the
             # 8s client wait ran out on every scan: DCA candidates kept
             # four-minute-old tiers and never revalidated mark-price (field
-            # soak 2026-12-18). Rank risk metadata first here too. This is
-            # ordering only; quotas, leases and freshness stay authoritative.
+            # soak 2026-12-18). Rank ONLY the rare risk metadata first here.
+            # Quotes and books must not outrank candles in this class: they
+            # are due again within a second, so ranking them first starved
+            # every scanner and DCA candle (second field soak, 2026-12-18).
+            regular_order = (
+                " ORDER BY CASE WHEN url IN ("
+                "'https://api.bybit.com/v5/market/risk-limit',"
+                "'https://api.bybit.com/v5/market/instruments-info'"
+                ") THEN 0 ELSE 1 END, next_due,k LIMIT ?"
+            )
             regular = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
               WHERE active_until>? AND next_due<=? AND priority_until<=?''' + skip_sql +
-              urgent_order, (now, now, now, *exclude, *skip_ws_routes, limit-len(urgent))).fetchall()
+              regular_order, (now, now, now, *exclude, *skip_ws_routes, limit-len(urgent))).fetchall()
             rows = [(row, True) for row in urgent] + [(row, False) for row in regular]
             if len(rows) < limit and len(urgent) == limit-reserve_regular:
                 more = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions

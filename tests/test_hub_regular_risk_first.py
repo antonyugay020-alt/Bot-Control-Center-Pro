@@ -8,6 +8,7 @@ bounded wait ran out on each scan and entries stayed blocked by
 """
 from __future__ import annotations
 
+import sqlite3
 import time
 
 from bcc.market_hub import HubRegistry
@@ -23,6 +24,12 @@ def test_regular_risk_tier_renewal_is_not_starved_by_scanner_candles(tmp_path):
                                    "interval": "1", "limit": 200})
         time.sleep(.01)
     registry.subscribe(RISK, {"category": "linear", "symbol": "BTCUSDT"})
+    # Every candle has waited longer than the just-expired tier row.
+    with sqlite3.connect(tmp_path / "market.sqlite") as db:
+        db.execute("UPDATE hub_subscriptions SET next_due=? WHERE url=?",
+                   (time.time() - 30, KLINE))
+        db.execute("UPDATE hub_subscriptions SET next_due=? WHERE url=?",
+                   (time.time() - 1, RISK))
 
     picked = registry.due(1)
 
@@ -38,3 +45,25 @@ def test_priority_demand_still_precedes_regular_risk(tmp_path):
     picked = registry.due(1)
 
     assert [params["symbol"] for _, _, params in picked] == ["HELDUSDT"]
+
+
+def test_regular_quotes_and_books_do_not_starve_older_candles(tmp_path):
+    # Second field soak: ranking every quote/book ahead of candles in the
+    # regular class left 110 of 132 coins with no candles for 40 minutes.
+    registry = HubRegistry(tmp_path / "market.sqlite")
+    registry.subscribe(KLINE, {"category": "linear", "symbol": "SCANUSDT",
+                               "interval": "1", "limit": 200})
+    time.sleep(.01)
+    registry.subscribe("https://api.bybit.com/v5/market/orderbook",
+                       {"category": "linear", "symbol": "BTCUSDT", "limit": 200})
+    registry.subscribe("https://api.bybit.com/v5/market/tickers", {"category": "linear"})
+    # The candle has waited longest; quotes/books were just re-armed.
+    with sqlite3.connect(tmp_path / "market.sqlite") as db:
+        db.execute("UPDATE hub_subscriptions SET next_due=? WHERE url=?",
+                   (time.time() - 30, KLINE))
+        db.execute("UPDATE hub_subscriptions SET next_due=? WHERE url<>?",
+                   (time.time() - 1, KLINE))
+
+    picked = registry.due(1)
+
+    assert [url for _, url, _ in picked] == [KLINE]
