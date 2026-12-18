@@ -67,3 +67,24 @@ def test_regular_quotes_and_books_do_not_starve_older_candles(tmp_path):
     picked = registry.due(1)
 
     assert [url for _, url, _ in picked] == [KLINE]
+
+
+def test_regular_instrument_rows_do_not_starve_older_candles(tmp_path):
+    # Third field soak: without split REST lanes each scanner coin's
+    # instruments-info row is re-due every second. Ranked first, ~130 of
+    # them filled every regular slot and candles never got through.
+    registry = HubRegistry(tmp_path / "market.sqlite")
+    registry.subscribe(KLINE, {"category": "linear", "symbol": "SCANUSDT",
+                               "interval": "1", "limit": 200})
+    for index in range(20):
+        registry.subscribe("https://api.bybit.com/v5/market/instruments-info",
+                           {"category": "linear", "symbol": f"COIN{index}USDT"})
+    with sqlite3.connect(tmp_path / "market.sqlite") as db:
+        db.execute("UPDATE hub_subscriptions SET next_due=? WHERE url=?",
+                   (time.time() - 30, KLINE))
+        db.execute("UPDATE hub_subscriptions SET next_due=? WHERE url<>?",
+                   (time.time() - 1, KLINE))
+
+    picked = registry.due(8)
+
+    assert KLINE in [url for _, url, _ in picked]
