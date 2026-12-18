@@ -723,9 +723,16 @@ class HubRegistry:
             urgent = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
               WHERE active_until>? AND next_due<=? AND priority_until>?''' + skip_sql +
               urgent_order, (now, now, now, *exclude, *skip_ws_routes, limit-reserve_regular)).fetchall()
+            # Scanner entry candidates hold no position, so their tier renewal
+            # is ordinary demand. Ordered only by next_due, an expired tier
+            # row queued behind a backlog of overdue scanner candles and the
+            # 8s client wait ran out on every scan: DCA candidates kept
+            # four-minute-old tiers and never revalidated mark-price (field
+            # soak 2026-12-18). Rank risk metadata first here too. This is
+            # ordering only; quotas, leases and freshness stay authoritative.
             regular = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
               WHERE active_until>? AND next_due<=? AND priority_until<=?''' + skip_sql +
-              ' ORDER BY next_due,k LIMIT ?', (now, now, now, *exclude, *skip_ws_routes, limit-len(urgent))).fetchall()
+              urgent_order, (now, now, now, *exclude, *skip_ws_routes, limit-len(urgent))).fetchall()
             rows = [(row, True) for row in urgent] + [(row, False) for row in regular]
             if len(rows) < limit and len(urgent) == limit-reserve_regular:
                 more = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions

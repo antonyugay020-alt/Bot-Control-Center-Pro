@@ -153,3 +153,22 @@ def test_old_grid_bots_keep_the_classic_mode():
         validate(bad)
     with pytest.raises(ValueError, match="одно из двух"):
         make(step_pct=1)
+
+
+def test_grid_deal_start_and_cycles_commit_through_the_real_paper_ledger(tmp_path):
+    """Windows soak 18.12: a non-execution GRID_DEAL event crashed every worker."""
+    from bcc.storage import Store
+    cfg = make(side="NEUTRAL", lower=None, upper=None, lower_pct=1, upper_pct=1, orders=10)
+    (tmp_path / "bot").mkdir()
+    store = Store(tmp_path / "bot", 1000)
+    with store.transaction() as (state, events):
+        arm_run(state, cfg)
+    for n, price in enumerate((100, 99.45, 100.6, 100)):
+        with store.transaction() as (state, events):
+            tick(cfg, state, price, 180000 + n, events)
+            state.pop("_books", None)
+    state = store.read(include_charts=False)
+    assert state["strategy"]["BTCUSDT"]["vgrid"]["number"] == 1
+    assert cycles(state) >= 1
+    store.audit()
+    assert all(e["action"] in ("OPEN", "CLOSE", "DCA", "PARTIAL") for e in store.history())

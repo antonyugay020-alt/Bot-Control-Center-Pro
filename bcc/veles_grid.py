@@ -79,8 +79,8 @@ def process(cfg, state, events, symbol, bars, bid, ask, now_ms, settings, g, rec
                 cycles=[list(c) for c in cycles], closed=0, number=runtime.get("vgrid_number", 0) + 1)
             runtime["vgrid_number"] = deal["number"]
             runtime.pop("vgrid_exit_clocks", None)
-            events.append(dict(type="GRID_DEAL", symbol=symbol, levels=len(prices),
-                               cycles=len(cycles)))
+            # ``events`` is the PAPER execution ledger: only fills belong
+            # there. The deal start lives in ``runtime["vgrid"]``.
         else:
             state["diagnostics"][symbol] = [
                 {"section": "GRID", "reason": "Ожидание условий входа",

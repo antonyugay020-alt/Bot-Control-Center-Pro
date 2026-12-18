@@ -16,25 +16,67 @@ def _tickers():
     return rows
 
 
-def test_fetch_tickers_keeps_only_traded_valid_linear_usdt_symbols():
+def test_fetch_tickers_keeps_only_traded_valid_linear_usdt_perpetuals():
+    tickers = {'retCode': 0, 'result': {'list': [
+        {'symbol': 'BTCUSDT', 'turnover24h': '5', 'lastPrice': '1'},
+        {'symbol': 'ETHUSDT', 'turnover24h': '7', 'lastPrice': '1'},
+        {'symbol': 'MOONSHOTUSDT', 'turnover24h': '9', 'lastPrice': '1'},
+        {'symbol': 'DEADUSDT', 'turnover24h': '0', 'lastPrice': '1'},
+        {'symbol': 'BTCPERP', 'turnover24h': '5', 'lastPrice': '1'},
+        {'symbol': 'BADUSDT', 'turnover24h': 'x', 'lastPrice': '1'},
+    ]}}
+    pages = [
+        {'retCode': 0, 'result': {'nextPageCursor': 'p2', 'list': [
+            {'symbol': 'BTCUSDT', 'contractType': 'LinearPerpetual',
+             'status': 'Trading', 'quoteCoin': 'USDT'},
+            {'symbol': 'MOONSHOTUSDT', 'contractType': 'LinearFutures',
+             'status': 'Trading', 'quoteCoin': 'USDT'},
+        ]}},
+        {'retCode': 0, 'result': {'nextPageCursor': '', 'list': [
+            {'symbol': 'ETHUSDT', 'contractType': 'LinearPerpetual',
+             'status': 'Trading', 'quoteCoin': 'USDT'},
+        ]}},
+    ]
+
     class Response:
+        def __init__(self, body):
+            self.body = body
+
         def raise_for_status(self):
             pass
 
         def json(self):
-            return {'retCode': 0, 'result': {'list': [
-                {'symbol': 'BTCUSDT', 'turnover24h': '5', 'lastPrice': '1'},
-                {'symbol': 'DEADUSDT', 'turnover24h': '0', 'lastPrice': '1'},
-                {'symbol': 'BTCPERP', 'turnover24h': '5', 'lastPrice': '1'},
-                {'symbol': 'BADUSDT', 'turnover24h': 'x', 'lastPrice': '1'},
-            ]}}
+            return self.body
     calls = []
 
     def get(url, params=None, timeout=None):
-        calls.append((url, params))
-        return Response()
-    assert soak.fetch_tickers(get) == {'BTCUSDT': 5.0}
-    assert calls == [(soak.TICKERS_URL, {'category': 'linear'})]
+        calls.append((url, dict(params)))
+        return Response(tickers if url == soak.TICKERS_URL else pages.pop(0))
+    assert soak.fetch_tickers(get) == {'BTCUSDT': 5.0, 'ETHUSDT': 7.0}
+    assert calls == [
+        (soak.TICKERS_URL, {'category': 'linear'}),
+        (soak.INSTRUMENTS_URL, {'category': 'linear', 'limit': 1000}),
+        (soak.INSTRUMENTS_URL, {'category': 'linear', 'limit': 1000, 'cursor': 'p2'}),
+    ]
+
+
+def test_fetch_tickers_fails_when_perpetual_list_is_refused():
+    class Response:
+        def __init__(self, body):
+            self.body = body
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.body
+
+    def get(url, params=None, timeout=None):
+        if url == soak.TICKERS_URL:
+            return Response({'retCode': 0, 'result': {'list': []}})
+        return Response({'retCode': 10006})
+    with pytest.raises(ValueError):
+        soak.fetch_tickers(get)
 
 
 @pytest.mark.parametrize('scale', sorted(soak.SCALES))

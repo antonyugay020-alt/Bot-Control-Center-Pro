@@ -53,6 +53,7 @@ WARMUP = 120          # seconds after start that are recorded but not judged
 HELD_STALE = 5.0      # an open position's price older than this is a miss
 CANDLE_LAG = 180.0    # last closed 1m candle older than this is a miss
 TICKERS_URL = 'https://api.bybit.com/v5/market/tickers'
+INSTRUMENTS_URL = 'https://api.bybit.com/v5/market/instruments-info'
 
 
 def fetch_tickers(get=None, timeout=10):
@@ -75,7 +76,32 @@ def fetch_tickers(get=None, timeout=10):
             continue
         if valid_symbol(symbol, 'VELES') and price > 0 and turnover > 0:
             result[symbol] = turnover
-    return result
+    # Tickers also list dated futures and pre-market rows. The app (rightly)
+    # refuses them, so a soak bot on such a coin measures nothing.
+    perpetual = perpetual_symbols(get, timeout)
+    return {symbol: turnover for symbol, turnover in result.items() if symbol in perpetual}
+
+
+def perpetual_symbols(get, timeout=10):
+    """Linear USDT perpetuals that Bybit reports as Trading."""
+    symbols, cursor = set(), None
+    for _ in range(20):
+        params = {'category': 'linear', 'limit': 1000}
+        if cursor:
+            params['cursor'] = cursor
+        response = get(INSTRUMENTS_URL, params=params, timeout=timeout)
+        response.raise_for_status()
+        body = response.json()
+        if body.get('retCode') != 0:
+            raise ValueError('Bybit instruments retCode %r' % body.get('retCode'))
+        for row in body['result']['list']:
+            if (row.get('contractType') == 'LinearPerpetual' and row.get('status') == 'Trading'
+                    and row.get('quoteCoin') == 'USDT'):
+                symbols.add(row.get('symbol'))
+        cursor = body['result'].get('nextPageCursor')
+        if not cursor:
+            return symbols
+    raise ValueError('Bybit instruments list did not end')
 
 
 def pick_symbols(tickers, scale, seed=17):
