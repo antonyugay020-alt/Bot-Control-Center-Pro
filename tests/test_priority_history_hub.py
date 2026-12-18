@@ -383,7 +383,7 @@ def test_parked_history_rearm_fences_old_completion(tmp_path):
             "SELECT subscription_token,next_due FROM hub_subscriptions WHERE k=?",
             (key,),
         ).fetchone()
-    assert new_gen != old_gen and next_due == 0
+    assert new_gen != old_gen and next_due < 0
     # A delayed stale ack from the former generation cannot park this
     # still-unsatisfied request back into the future.
     assert not reg.finish_owned(key, 3600, "owner",
@@ -410,7 +410,7 @@ def test_parallel_demand_does_not_rotate_active_generation(tmp_path):
             "SELECT subscription_token,next_due FROM hub_subscriptions WHERE k=?",
             (key,),
         ).fetchone()
-    assert due == 0 and current == original
+    assert due < 0 and current == original
     assert reg.claim_leader("owner", lifetime=30)
     assert reg.finish_owned(key, 3600, "owner",
                             token=reg.leader_token("owner"),

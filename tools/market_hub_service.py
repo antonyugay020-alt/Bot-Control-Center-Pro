@@ -403,6 +403,7 @@ def main():
                               "central_demand": demand_server.stats() if demand_server is not None else None,
                               "wal_maintenance": wal_maintenance.stats() if wal_maintenance is not None else None,
                               "rest_lanes": hub.rest_lane_health(),
+                              "rest_routes": hub.route_queue_health(),
                               "mark_delivery": {
                                   "enabled": os.environ.get("BCC_BYBIT_MARK_DELIVERY_CANDIDATE")=="1",
                                   "balanced_batch": os.environ.get("BCC_BYBIT_MARK_DELIVERY_CANDIDATE")=="1",

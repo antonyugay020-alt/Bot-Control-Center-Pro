@@ -135,6 +135,10 @@ def pick_symbols(tickers, scale, seed=17):
     return dict(source=source, liquid=liquid, quiet=quiet, grid=grid, scanners=scanners)
 
 
+DCA_DEPOSIT = 2000.0       # PAPER money: covers BTC's minimum order
+DCA_ALLOCATION_PCT = 95.0  # headroom for fees and the mark-price spread
+
+
 def fleet(symbols):
     """Return [(kind, config)] for the run. Every config is validated PAPER."""
     bots = []
@@ -142,8 +146,14 @@ def fleet(symbols):
         for symbol in symbols[kind]:
             # No entry conditions: the deal opens at once, so the bot must
             # keep a live mark for an open position for the whole run.
-            cfg = veles_dca(name=f'SOAK DCA {kind} {symbol}', pairs=[symbol], deposit=100.0,
+            cfg = veles_dca(name=f'SOAK DCA {kind} {symbol}', pairs=[symbol], deposit=DCA_DEPOSIT,
                             orders=5, coverage_pct=3.0, take_profit_pct=0.3)
+            # Fourth soak: with 100% of a 100 USDT deposit at 1x, the margin
+            # check (orders + fees + mark spread) exceeded the capital, so
+            # most DCA bots never opened a deal and the run did not exercise
+            # marks for open positions. BTC also missed its minimum order.
+            # Soak only: leave headroom for fees and a large enough deposit.
+            cfg['settings']['allocation_pct'] = DCA_ALLOCATION_PCT
             bots.append(('dca_' + kind, cfg))
     for symbol in symbols['grid']:
         cfg = veles_grid(name=f'SOAK GRID {symbol}', pair=symbol, side='NEUTRAL',

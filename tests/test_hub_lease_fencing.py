@@ -24,6 +24,12 @@ def _subscription(registry, key):
         ).fetchone()
 
 
+def _waiting(row):
+    # Unacknowledged demand: no error and still queued. Waiting demand is
+    # stamped with its arrival on the negative demand epoch (field soak 4).
+    return row[1] < 0 and row[2] == ""
+
+
 def test_released_and_reclaimed_same_owner_cannot_acknowledge_old_work(tmp_path):
     registry = HubRegistry(tmp_path / "hub.sqlite")
     key = registry.subscribe(URL, {"symbol": "BTCUSDT"})
@@ -37,7 +43,7 @@ def test_released_and_reclaimed_same_owner_cannot_acknowledge_old_work(tmp_path)
     second = registry.leader_token("producer")
     assert second and second != first
     assert not registry.finish_owned(key, 500, "producer", "stale", token=first, subscription_token=_generation(registry, key))
-    assert _subscription(registry, key)[1:3] == (0, "")
+    assert _waiting(_subscription(registry, key))
     assert registry.finish_owned(key, 2, "producer", "new", token=second, subscription_token=_generation(registry, key))
     assert _subscription(registry, key)[2] == "new"
 
@@ -51,7 +57,7 @@ def test_legacy_unowned_completion_cannot_bypass_lease_fence(tmp_path):
         assert "Unfenced" in str(exc)
     else:
         raise AssertionError("unowned hub completion was accepted")
-    assert _subscription(registry, key)[1:3] == (0, "")
+    assert _waiting(_subscription(registry, key))
 
 
 def test_expired_same_owner_mints_new_fencing_generation(tmp_path):
@@ -136,7 +142,7 @@ def test_nonblocking_hub_discards_old_epoch_future_before_ack(tmp_path):
         assert hub._inflight[key][0].done()
         hub._leader_check_due = 0
         hub.poll_nonblocking()  # stale completion is discarded; fresh fetch queued
-        assert _subscription(registry, key)[1:3] == (0, "")
+        assert _waiting(_subscription(registry, key))
         assert len(calls) <= 2
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:

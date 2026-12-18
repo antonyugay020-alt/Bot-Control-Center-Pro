@@ -55,7 +55,7 @@ def test_expired_subscription_revives_immediately_without_old_priority(tmp_path)
     registry.subscribe(URL, params("BTCUSDT"), lifetime=60, priority=False)
     active_until, next_due, last_error, priority_until = state(registry, key)
     assert active_until > now
-    assert next_due == 0
+    assert next_due < 0  # waiting demand, stamped with its arrival
     assert last_error == ""
     assert priority_until == 0
     assert (key, URL, params("BTCUSDT")) in registry.due(limit=8)

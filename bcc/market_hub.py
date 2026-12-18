@@ -21,6 +21,20 @@ from .hub_demand import enabled as central_demand_enabled
 from .public_wal import configure_writer, WriterTiming
 
 
+# Offset of the demand-arrival epoch used for waiting client demand in
+# hub_subscriptions.next_due (see HubRegistry._write_subscription). Any
+# value below zero is "due now"; its order is the arrival time.
+DEMAND_EPOCH = 1e10
+
+
+def queue_wait(next_due, now):
+    """Seconds a due row has waited, for either next_due encoding."""
+    if next_due is None or next_due == 0 or next_due > now:
+        return 0.0
+    since = next_due + DEMAND_EPOCH if next_due < 0 else next_due
+    return max(0.0, now - since)
+
+
 class HubRegistry:
     def __init__(self, path):
         self.path = Path(path)
@@ -375,10 +389,22 @@ class HubRegistry:
 
     @staticmethod
     def _write_subscription(db, row, now):
+        # Demand queue order (field soaks 2026-12-18). A new or re-armed
+        # request is stamped with its arrival time on a separate "demand
+        # epoch" (now - DEMAND_EPOCH, always negative). Rows a producer has
+        # finished carry ordinary positive deadlines. Consequences:
+        #  * waiting client demand is served before scheduled re-polls of
+        #    any route, and in arrival order among itself;
+        #  * re-arming an already waiting row keeps its place, so frequent
+        #    client renewals never push a row back (no FIFO collapse);
+        #  * ties are no longer broken by the hash key. With every re-armed
+        #    row at next_due=0 the same high-hash coins lost every tie and
+        #    never got candles under load (fourth field soak).
         key, url, encoded, lifetime, priority, force_due = row
         generation = uuid.uuid4().hex
+        arrival = now - DEMAND_EPOCH
         db.execute('''INSERT INTO hub_subscriptions(k,url,params,active_until,next_due,priority_until,subscription_token)
-          VALUES(?,?,?,?,0,?,?) ON CONFLICT(k) DO UPDATE SET
+          VALUES(?,?,?,?,?,?,?) ON CONFLICT(k) DO UPDATE SET
           active_until=max(hub_subscriptions.active_until,excluded.active_until),
           subscription_token=CASE
                          WHEN (?=1 AND hub_subscriptions.next_due>?)
@@ -395,15 +421,20 @@ class HubRegistry:
           next_due=CASE WHEN ?=1 OR hub_subscriptions.active_until<=?
                         OR hub_subscriptions.params<>excluded.params
                         OR hub_subscriptions.url<>excluded.url
-                        THEN 0 ELSE hub_subscriptions.next_due END,
+                        THEN CASE WHEN hub_subscriptions.next_due<0
+                                  AND hub_subscriptions.active_until>?
+                                  AND hub_subscriptions.params=excluded.params
+                                  AND hub_subscriptions.url=excluded.url
+                                  THEN hub_subscriptions.next_due ELSE excluded.next_due END
+                        ELSE hub_subscriptions.next_due END,
           last_error=CASE WHEN hub_subscriptions.active_until<=?
                           OR hub_subscriptions.params<>excluded.params
                           OR hub_subscriptions.url<>excluded.url
                           THEN '' ELSE hub_subscriptions.last_error END''',
-          (key, url, encoded, now + lifetime,
+          (key, url, encoded, now + lifetime, arrival,
            now + min(lifetime * 0.75, 90) if priority else 0,
            generation, int(force_due), now, now, now,
-           int(force_due), now, now))
+           int(force_due), now, now, now))
         return key
 
     def subscribe(self, url, params, *, lifetime=60, priority=False, force_due=False):
@@ -822,6 +853,11 @@ class MarketDataHub:
         self._repair_recheck_due = 0.
         self._repair_scheduled = 0
         self._repair_completed = 0
+        # Aggregate REST dispatch counters per public route. Route names
+        # only: no symbols, prices or account data. Field soak logs need
+        # them to tell which request kind owns the shared Hub lanes.
+        self._route_stats_lock = threading.Lock()
+        self._route_stats = {}
         # WS -> SQLite publication evidence. Aggregate only: no symbols,
         # prices, account details, or exchange timestamp modifications.
         self._ws_publication_lock = threading.Lock()
@@ -1416,8 +1452,10 @@ class MarketDataHub:
         )
         if context is not None:
             context.position_mark = financial_priority
+        outcome = 'failed'
         try:
             result = self.source.get(url, params=params)
+            outcome = 'ok'
             if (getattr(self.source.shared,"central_repair",False)
                     and url=="https://api.bybit.com/v5/market/kline"
                     and type(params) is dict and params.get("interval")=="1"
@@ -1431,8 +1469,58 @@ class MarketDataHub:
                         self._repair_completed += 1
             return result
         finally:
+            self._count_route(url, urgent, outcome)
             if context is not None:
                 context.position_mark = previous
+
+    @staticmethod
+    def route_name(url):
+        """Short public route label for diagnostics, e.g. ``kline``."""
+        if type(url) is not str:
+            return 'unknown'
+        path = url.split('?', 1)[0].rstrip('/')
+        for prefix in ('/v5/market/', '/api/v3/'):
+            if prefix in path:
+                return path.split(prefix, 1)[1] or 'unknown'
+        return path.rsplit('/', 1)[-1] or 'unknown'
+
+    def _count_route(self, url, urgent, outcome):
+        name = ('urgent:' if urgent else 'regular:') + self.route_name(url)
+        with self._route_stats_lock:
+            row = self._route_stats.setdefault(name, {'ok': 0, 'failed': 0})
+            row[outcome] += 1
+
+    def route_queue_health(self, now=None):
+        """Per-route dispatch counters plus the current due backlog.
+
+        ``oldest_wait`` is how long the oldest due row of that route has
+        waited for a REST lane, in seconds. It makes queue starvation of
+        one request kind visible in the soak log instead of only as a
+        generic client timeout.
+        """
+        with self._route_stats_lock:
+            dispatched = {name: dict(row) for name, row in self._route_stats.items()}
+        backlog = {}
+        now = time.time() if now is None else now
+        try:
+            with self.registry._connect() as db:
+                rows = db.execute(
+                    "SELECT url, priority_until>? AS urgent, COUNT(*), MIN(next_due) "
+                    "FROM hub_subscriptions WHERE active_until>? AND next_due<=? "
+                    "GROUP BY url, priority_until>?",
+                    (now, now, now, now)).fetchall()
+        except sqlite3.Error:
+            rows = None
+        if rows is None:
+            backlog = None
+        else:
+            for url, urgent, count, oldest in rows:
+                name = ('urgent:' if urgent else 'regular:') + self.route_name(url)
+                entry = backlog.setdefault(name, {'due': 0, 'oldest_wait': 0.0})
+                entry['due'] += int(count)
+                entry['oldest_wait'] = max(entry['oldest_wait'],
+                                           round(queue_wait(oldest, now), 1))
+        return {'dispatched': dispatched, 'backlog': backlog}
 
     def _acknowledge(self, key, delay, error, *, token, generation):
         """Classify a fenced acknowledgement without confusing subscriber churn
@@ -1464,9 +1552,13 @@ class MarketDataHub:
             return 3600.
         delay = 2. if failed else 120. if '/risk-limit' in url else .25 if 'orderbook' in url or '/book' in url else 1.
         cap = delay
-        if not failed and self._history_pool is not None:
+        if not failed:
             # Only an existing cache row proves a long metadata deadline.
-            # Missing rows keep the original short retry interval.
+            # Missing rows keep the original short retry interval. This
+            # holds with or without split REST lanes: re-polling a cached
+            # instruments row every second returns the identical snapshot
+            # but took a whole urgent lane about 11 times a second in the
+            # fourth field soak.
             if '/instruments-info' in url:
                 cap = 3600.
             elif '/funding/history' in url:

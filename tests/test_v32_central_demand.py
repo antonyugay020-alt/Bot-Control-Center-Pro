@@ -111,7 +111,7 @@ def test_one_shot_rearm_and_stale_endpoint_recovery(central):
     assert client.request_once(url,query) == key
     with cache.read_db() as db:
         after, due = db.execute('SELECT subscription_token,next_due FROM hub_subscriptions WHERE k=?',(key,)).fetchone()
-        assert after != before and due == 0
+        assert after != before and due < 0
     endpoint = endpoint_path(path)
     original = endpoint.read_bytes()
     try:

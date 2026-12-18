@@ -264,3 +264,15 @@ def test_bounds_and_fresh_folder_are_enforced(tmp_path):
         soak.run(tmp_path, every=1)
     with pytest.raises(ValueError):
         soak.run(tmp_path, scale='huge')
+
+
+def test_soak_dca_bots_can_afford_their_first_deal_with_fees():
+    # Fourth soak: 100% of a 100 USDT deposit at 1x left no room for fees,
+    # so DCA bots stayed out of the market and never exercised marks.
+    symbols = dict(source='bybit', liquid=['BTCUSDT'], quiet=['QUSDT'], grid=[], scanners=[])
+    dca = [cfg for kind, cfg in soak.fleet(symbols) if kind.startswith('dca_')]
+    assert len(dca) == 2
+    for cfg in dca:
+        assert cfg['capital'] >= 1000
+        assert cfg['settings']['allocation_pct'] < 100
+        assert cfg['settings']['leverage'] == 1.0

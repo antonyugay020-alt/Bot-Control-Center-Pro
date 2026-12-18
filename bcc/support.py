@@ -65,8 +65,18 @@ def _market_health_summary(snapshot, status, *, now=None):
                 error = channels.get(channel)
                 if isinstance(error, str) and error:
                     result["unavailable_counts"][channel] += 1
-                    if error == "Market Data Hub: нет свежего снимка (очередь или источник недоступен)":
+                    prefix = "Market Data Hub: нет свежего снимка (очередь или источник недоступен)"
+                    if error.startswith(prefix):
                         result["hub_snapshot_timeouts"][channel] += 1
+                        # The client names the public route it waited for.
+                        # Keep only a short route label, never free text.
+                        route = error[len(prefix):].strip()
+                        route = route[1:-1] if route.startswith("[") and route.endswith("]") else ""
+                        if not (route and len(route) <= 40
+                                and all(ch.isascii() and (ch.isalnum() or ch in "-/_") for ch in route)):
+                            route = "unknown"
+                        routes = result.setdefault("hub_snapshot_timeout_routes", {})
+                        routes[route] = routes.get(route, 0) + 1
     pressure = health.get("scheduler_pressure")
     if isinstance(pressure, dict):
         keys = ("configured_symbols", "priority_symbols", "unmarked_priority",
@@ -306,10 +316,18 @@ def _public_market_diagnostics(root, dest):
                         "SELECT COUNT(*) FROM hub_subscriptions WHERE active_until>? AND next_due<=?",
                         (now, now),
                     ).fetchone()[0]
+                    # Waiting client demand: legacy 0 sentinel or a negative
+                    # arrival stamp (bcc.market_hub.DEMAND_EPOCH).
                     info["subscriptions_not_yet_fetched"] = conn.execute(
-                        "SELECT COUNT(*) FROM hub_subscriptions WHERE active_until>? AND next_due=0",
+                        "SELECT COUNT(*) FROM hub_subscriptions WHERE active_until>? AND next_due<=0",
                         (now,),
                     ).fetchone()[0]
+                    from .market_hub import queue_wait
+                    demand = conn.execute(
+                        "SELECT MIN(next_due) FROM hub_subscriptions WHERE active_until>? AND next_due<0",
+                        (now,),
+                    ).fetchone()[0]
+                    info["oldest_demand_wait_seconds"] = round(queue_wait(demand, now), 2)
                     oldest = conn.execute(
                         "SELECT MIN(next_due) FROM hub_subscriptions WHERE active_until>? AND next_due>0 AND next_due<=?",
                         (now, now),

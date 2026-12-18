@@ -130,7 +130,7 @@ def test_stale_leader_cannot_acknowledge_after_lease_transfer(tmp_path):
         _pump(hub, .15)
         with reg._connect() as db:
             due = db.execute('SELECT next_due FROM hub_subscriptions WHERE k=?', (key,)).fetchone()[0]
-        assert due == 0, 'Old owner must not acknowledge work after handover'
+        assert due < 0, 'Old owner must not acknowledge work after handover'
     finally:
         release.set()
         hub.close()
