@@ -276,3 +276,11 @@ def test_soak_dca_bots_can_afford_their_first_deal_with_fees():
         assert cfg['capital'] >= 1000
         assert cfg['settings']['allocation_pct'] < 100
         assert cfg['settings']['leverage'] == 1.0
+
+
+def test_soak_grid_levels_clear_the_exchange_minimum():
+    # Fifth soak: 100 USDT over 11 levels put BTC and ETH grid orders below
+    # the exchange minimum, so those grids never opened a level.
+    symbols = dict(source='bybit', liquid=[], quiet=[], grid=['BTCUSDT'], scanners=[])
+    grids = [cfg for kind, cfg in soak.fleet(symbols) if kind == 'grid']
+    assert grids and all(cfg['capital'] >= 1000 for cfg in grids)

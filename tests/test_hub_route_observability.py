@@ -59,7 +59,7 @@ def test_dispatch_counters_split_by_route_urgency_and_outcome(tmp_path):
     assert dispatched == {
         "regular:kline": {"ok": 2, "failed": 0},
         "urgent:kline": {"ok": 1, "failed": 0},
-        "urgent:risk-limit": {"ok": 0, "failed": 1},
+        "urgent:risk-limit": {"ok": 0, "failed": 1, "reasons": {"RuntimeError": 1}},
     }
     assert "BTCUSDT" not in repr(dispatched)
 
@@ -100,3 +100,34 @@ def test_support_report_counts_snapshot_timeouts_per_named_route():
     assert summary["hub_snapshot_timeouts"] == {"history": 4, "quote": 1}
     assert summary["hub_snapshot_timeout_routes"] == {"kline": 2, "tickers": 1, "unknown": 2}
     assert "secret" not in repr(summary)
+
+
+def test_backlog_leaves_out_requests_served_by_websocket(tmp_path):
+    # Fifth soak: WS-served quote and book rows never wait for REST but
+    # were reported as a 20-minute urgent backlog.
+    path = tmp_path / "market.sqlite"
+    registry = HubRegistry(path)
+    registry.subscribe("https://api.bybit.com/v5/market/tickers",
+                       {"category": "linear", "symbol": "WSUSDT"}, priority=True)
+    registry.subscribe("https://api.bybit.com/v5/market/tickers", {"category": "linear"})
+    hub = MarketDataHub(path, _Source())
+    hub.source._quote_stream = object()
+
+    backlog = hub.route_queue_health()["backlog"]
+
+    assert "urgent:tickers" not in backlog
+    assert backlog["regular:tickers"]["due"] == 1  # the broad pack still uses REST
+
+
+def test_failure_reasons_are_bounded_class_names(tmp_path):
+    source = _Source()
+    source.fail = True
+    hub = MarketDataHub(tmp_path / "market.sqlite", source)
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            hub._fetch_public(KLINE, {"category": "linear", "symbol": "XUSDT",
+                                      "interval": "1", "limit": 10}, urgent=False)
+
+    row = hub.route_queue_health()["dispatched"]["regular:kline"]
+
+    assert row == {"ok": 0, "failed": 3, "reasons": {"RuntimeError": 3}}

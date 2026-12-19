@@ -137,6 +137,9 @@ def pick_symbols(tickers, scale, seed=17):
 
 DCA_DEPOSIT = 2000.0       # PAPER money: covers BTC's minimum order
 DCA_ALLOCATION_PCT = 95.0  # headroom for fees and the mark-price spread
+# Fifth soak: 100 USDT over 11 levels left BTC and ETH grid orders below the
+# exchange minimum ("Объём ниже биржевого минимума"). PAPER money.
+GRID_DEPOSIT = 2000.0
 
 
 def fleet(symbols):
@@ -157,7 +160,7 @@ def fleet(symbols):
             bots.append(('dca_' + kind, cfg))
     for symbol in symbols['grid']:
         cfg = veles_grid(name=f'SOAK GRID {symbol}', pair=symbol, side='NEUTRAL',
-                         deposit=100.0, lower_pct=1.0, upper_pct=1.0, orders=10)
+                         deposit=GRID_DEPOSIT, lower_pct=1.0, upper_pct=1.0, orders=10)
         bots.append(('grid', cfg))
     for index, chunk in enumerate(symbols['scanners'], 1):
         cfg = defaults('VELES')

@@ -656,31 +656,12 @@ class HubRegistry:
                 (now,),
             ).fetchone() is not None
 
-    def due(self, limit=32, *, reserve_regular=0, exclude=(), include_priority=False,
-            include_generation=False, skip_ws_routes=(), history_lane=None,
-            repair_lane=None):
-        # Urgent position marks first, reserve slots for scans.
-        if history_lane is not None and type(history_lane) is not bool:
-            raise ValueError("Invalid REST history lane selector")
+    @staticmethod
+    def ws_skip_sql(skip_ws_routes):
+        """SQL filter for request shapes served by WebSocket, not REST.
 
-        if repair_lane is not None and (type(repair_lane) is not bool or history_lane is not True):
-            raise ValueError('Invalid canonical repair lane selector')
-
-        # Urgency belongs to a short renewable lease, not a permanent flag.
-        if type(include_generation) is not bool:
-            raise ValueError('Hub generation flag must be boolean')
-        if type(limit) is not int or limit < 1:
-            raise ValueError('Invalid due batch limit')
-        if type(reserve_regular) is not int or not 0 <= reserve_regular < limit:
-            raise ValueError('Invalid regular reservation')
-        # Exclude already running requests in SQL, not after LIMIT. Otherwise
-        # the same few due rows hide thousands of pending subscriptions and
-        # cause duplicate fetches whenever a slow HTTP request is in flight.
-        exclude = tuple(exclude)
-        if any(type(key) is not str for key in exclude) or len(exclude) > 64:
-            raise ValueError('Invalid in-flight Hub exclusion keys')
-        skip_sql = (' AND k NOT IN (' + ','.join('?' for _ in exclude) + ')') if exclude else ''
-        skip_ws_routes = tuple(skip_ws_routes)
+        The caller binds one ``url=?`` parameter per route, in order.
+        """
         ws_routes = frozenset({
             "https://api.bybit.com/v5/market/tickers",
             "https://api.bybit.com/v5/market/orderbook",
@@ -717,7 +698,35 @@ class HubRegistry:
                              "AND json_extract(params,'$.limit')=50")
                 clauses.append("NOT (url=? AND CASE WHEN json_valid(params) "
                                "THEN (" + shape + ") ELSE 0 END)")
-            skip_sql += ' AND ' + ' AND '.join(clauses)
+            return ' AND ' + ' AND '.join(clauses)
+        return ''
+
+    def due(self, limit=32, *, reserve_regular=0, exclude=(), include_priority=False,
+            include_generation=False, skip_ws_routes=(), history_lane=None,
+            repair_lane=None):
+        # Urgent position marks first, reserve slots for scans.
+        if history_lane is not None and type(history_lane) is not bool:
+            raise ValueError("Invalid REST history lane selector")
+
+        if repair_lane is not None and (type(repair_lane) is not bool or history_lane is not True):
+            raise ValueError('Invalid canonical repair lane selector')
+
+        # Urgency belongs to a short renewable lease, not a permanent flag.
+        if type(include_generation) is not bool:
+            raise ValueError('Hub generation flag must be boolean')
+        if type(limit) is not int or limit < 1:
+            raise ValueError('Invalid due batch limit')
+        if type(reserve_regular) is not int or not 0 <= reserve_regular < limit:
+            raise ValueError('Invalid regular reservation')
+        # Exclude already running requests in SQL, not after LIMIT. Otherwise
+        # the same few due rows hide thousands of pending subscriptions and
+        # cause duplicate fetches whenever a slow HTTP request is in flight.
+        exclude = tuple(exclude)
+        if any(type(key) is not str for key in exclude) or len(exclude) > 64:
+            raise ValueError('Invalid in-flight Hub exclusion keys')
+        skip_sql = (' AND k NOT IN (' + ','.join('?' for _ in exclude) + ')') if exclude else ''
+        skip_ws_routes = tuple(skip_ws_routes)
+        skip_sql += self.ws_skip_sql(skip_ws_routes)
         if history_lane is not None:
             # Filter BEFORE LIMIT, not after fetching the head of the
             # combined queue. Only this fixed allowlisted route is separated.
@@ -1456,6 +1465,11 @@ class MarketDataHub:
         try:
             result = self.source.get(url, params=params)
             outcome = 'ok'
+        except BaseException as exc:
+            # Exception class only: never the message, which may carry a
+            # symbol or provider text.
+            outcome = 'failed:' + type(exc).__name__
+            raise
             if (getattr(self.source.shared,"central_repair",False)
                     and url=="https://api.bybit.com/v5/market/kline"
                     and type(params) is dict and params.get("interval")=="1"
@@ -1486,9 +1500,16 @@ class MarketDataHub:
 
     def _count_route(self, url, urgent, outcome):
         name = ('urgent:' if urgent else 'regular:') + self.route_name(url)
+        reason = None
+        if outcome.startswith('failed:'):
+            outcome, reason = 'failed', outcome[7:][:40]
         with self._route_stats_lock:
             row = self._route_stats.setdefault(name, {'ok': 0, 'failed': 0})
             row[outcome] += 1
+            if reason:
+                reasons = row.setdefault('reasons', {})
+                if reason in reasons or len(reasons) < 8:
+                    reasons[reason] = reasons.get(reason, 0) + 1
 
     def route_queue_health(self, now=None):
         """Per-route dispatch counters plus the current due backlog.
@@ -1499,16 +1520,22 @@ class MarketDataHub:
         generic client timeout.
         """
         with self._route_stats_lock:
-            dispatched = {name: dict(row) for name, row in self._route_stats.items()}
+            dispatched = {name: {key: dict(value) if isinstance(value, dict) else value
+                                 for key, value in row.items()}
+                          for name, row in self._route_stats.items()}
         backlog = {}
         now = time.time() if now is None else now
         try:
             with self.registry._connect() as db:
+                # Rows served by WebSocket never wait for a REST lane; the
+                # fifth soak reported them as a 20-minute "backlog".
+                routes = self._websocket_queue_exclusions()
                 rows = db.execute(
                     "SELECT url, priority_until>? AS urgent, COUNT(*), MIN(next_due) "
-                    "FROM hub_subscriptions WHERE active_until>? AND next_due<=? "
-                    "GROUP BY url, priority_until>?",
-                    (now, now, now, now)).fetchall()
+                    "FROM hub_subscriptions WHERE active_until>? AND next_due<=?"
+                    + HubRegistry.ws_skip_sql(routes) +
+                    " GROUP BY url, priority_until>?",
+                    (now, now, now, *routes, now)).fetchall()
         except sqlite3.Error:
             rows = None
         if rows is None:
