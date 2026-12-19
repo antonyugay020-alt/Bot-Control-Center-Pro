@@ -75,3 +75,34 @@ def test_real_worker_publishes_recovery_instead_of_a_sticky_historical_warning(t
     assert status['market_health']['unavailable_symbols']=={}
     assert display_market_status('Работает',status)=='Работает'
     store.audit();assert not store.history()
+
+
+def test_coin_bybit_does_not_trade_is_skipped_without_market_error_status():
+    # Anton's fleet, 2026-12-19: AEON and AIOZ are not tradable USDT
+    # perpetuals on Bybit. The bot skipped them, but its status stayed
+    # "ошибки рыночных данных" for hours while every other coin traded.
+    health = {'last_completed_utc': 100, 'unavailable_symbols': {}}
+    reason = 'Метаданные не подтверждают доступный бессрочный USDT-контракт AEONUSDT'
+    assert record_market_outcome(health, 'AEONUSDT', quote=reason)
+    record_market_outcome(health, 'BTCUSDT', quote='', history='')
+
+    status = display_market_status('Работает', {'market_health': health}, now=100)
+
+    assert 'ошибки' not in status and 'нет свежих' not in status
+    assert status == 'Работает · пропущено монет, которые не торгуются на Bybit: 1'
+    assert health['unavailable_symbols'] == {}
+    # A real data failure on another coin still shows as an error.
+    record_market_outcome(health, 'ETHUSDT', quote='Market Data Hub: нет свежего снимка')
+    assert 'ошибки' in display_market_status('Работает', {'market_health': health}, now=100)
+
+
+def test_old_untradable_error_is_cleared_and_a_relisted_coin_recovers():
+    reason = 'Метаданные не подтверждают доступный бессрочный USDT-контракт AIOZUSDT'
+    # Health saved by an older version still lists the coin as an error.
+    health = {'last_completed_utc': 100, 'unavailable_symbols': {'AIOZUSDT': {'quote': reason}}}
+    record_market_outcome(health, 'AIOZUSDT', quote=reason)
+    assert health['unavailable_symbols'] == {}
+    assert 'AIOZUSDT' in health['untradable_symbols']
+    record_market_outcome(health, 'AIOZUSDT', quote='', history='')
+    assert health['untradable_symbols'] == {}
+    assert display_market_status('Работает', {'market_health': health}, now=100) == 'Работает'
