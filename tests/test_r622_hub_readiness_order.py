@@ -28,7 +28,7 @@ def test_child_writes_authenticated_receipt_before_processing_slow_queue(tmp_pat
         registry = Registry()
         def __init__(self, cache, *, max_workers=1):
             assert cache == str(tmp_path / 'cache.sqlite')
-            assert max_workers == 12  # default concurrency since 2026-12-19
+            assert max_workers == 6
         def acquire_leadership(self, *, lifetime):
             return 'epoch' if self.registry.claim_leader(self.owner, lifetime=lifetime) else None
         def poll_nonblocking(self, *, market_ready):
@@ -68,7 +68,7 @@ def test_child_never_claims_readiness_while_leader_lease_is_denied(tmp_path, mon
         owner = 'not-leader'
         registry = Registry()
         def __init__(self, cache, *, max_workers=1):
-            assert max_workers == 12  # default concurrency since 2026-12-19
+            assert max_workers == 6
         def acquire_leadership(self, *, lifetime):
             return 'epoch' if self.registry.claim_leader(self.owner, lifetime=lifetime) else None
         def poll_nonblocking(self, *, market_ready):
