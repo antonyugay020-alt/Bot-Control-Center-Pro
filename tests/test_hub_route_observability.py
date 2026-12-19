@@ -59,7 +59,7 @@ def test_dispatch_counters_split_by_route_urgency_and_outcome(tmp_path):
     assert dispatched == {
         "regular:kline": {"ok": 2, "failed": 0},
         "urgent:kline": {"ok": 1, "failed": 0},
-        "urgent:risk-limit": {"ok": 0, "failed": 1, "reasons": {"RuntimeError": 1}},
+        "urgent:risk-limit": {"ok": 0, "failed": 1, "reasons": {"RuntimeError: upstream": 1}},
     }
     assert "BTCUSDT" not in repr(dispatched)
 
@@ -130,4 +130,17 @@ def test_failure_reasons_are_bounded_class_names(tmp_path):
 
     row = hub.route_queue_health()["dispatched"]["regular:kline"]
 
-    assert row == {"ok": 0, "failed": 3, "reasons": {"RuntimeError": 3}}
+    assert row == {"ok": 0, "failed": 3, "reasons": {"RuntimeError: upstream": 3}}
+
+
+@pytest.mark.parametrize("message,label", [
+    ("Общий бюджет публичных запросов исчерпан; ожидание",
+     "DataUnavailable: Общий бюджет публичных запросов исчерпан; ожидание"),
+    ("Общий лимит запросов api.bybit.com", "DataUnavailable: Общий лимит запросов api.bybit.com"),
+    ("Bybit: symbol 1000PEPEUSDT invalid at 1797663658",
+     "DataUnavailable: Bybit: symbol * invalid at *"),
+    ("", "DataUnavailable"),
+])
+def test_failure_label_keeps_the_reason_and_masks_symbols_and_numbers(message, label):
+    from bcc.market import DataUnavailable
+    assert MarketDataHub.failure_label(DataUnavailable(message)) == label

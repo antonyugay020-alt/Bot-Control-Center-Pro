@@ -1466,9 +1466,7 @@ class MarketDataHub:
             result = self.source.get(url, params=params)
             outcome = 'ok'
         except BaseException as exc:
-            # Exception class only: never the message, which may carry a
-            # symbol or provider text.
-            outcome = 'failed:' + type(exc).__name__
+            outcome = 'failed:' + self.failure_label(exc)
             raise
             if (getattr(self.source.shared,"central_repair",False)
                     and url=="https://api.bybit.com/v5/market/kline"
@@ -1498,11 +1496,28 @@ class MarketDataHub:
                 return path.split(prefix, 1)[1] or 'unknown'
         return path.rsplit('/', 1)[-1] or 'unknown'
 
+    @staticmethod
+    def failure_label(exc):
+        """Short failure reason for diagnostics: class plus a scrubbed message.
+
+        A soak report showed hundreds of DataUnavailable risk-tier failures
+        without saying whether a request budget, a provider cooldown or an
+        HTTP error caused them. Ticker-like tokens and numbers are masked so
+        the label never carries a symbol, price or identifier.
+        """
+        import re
+        text = ' '.join(str(exc).split())
+        text = re.sub(r'\b[A-Z0-9]{2,}(?:USDT|USDC|USD|PERP)\b', '*', text)
+        text = re.sub(r'[0-9a-fA-F]{12,}', '*', text)
+        text = re.sub(r'\d+(?:[.,]\d+)*', '*', text)
+        label = type(exc).__name__ + (': ' + text if text else '')
+        return label[:80]
+
     def _count_route(self, url, urgent, outcome):
         name = ('urgent:' if urgent else 'regular:') + self.route_name(url)
         reason = None
         if outcome.startswith('failed:'):
-            outcome, reason = 'failed', outcome[7:][:40]
+            outcome, reason = 'failed', outcome[7:][:80]
         with self._route_stats_lock:
             row = self._route_stats.setdefault(name, {'ok': 0, 'failed': 0})
             row[outcome] += 1
