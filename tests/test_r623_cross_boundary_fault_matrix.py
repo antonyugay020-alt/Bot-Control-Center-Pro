@@ -96,5 +96,5 @@ def test_valid_public_client_repairs_only_damaged_subscription(tmp_path):
     with registry._connect() as conn:
         raw, error, due = conn.execute('SELECT params,last_error,next_due FROM hub_subscriptions WHERE k=?', (key,)).fetchone()
     assert json.loads(raw) == params
-    assert error == '' and due == 0
+    assert error == '' and due < 0
     assert registry.due()[0][0] == key

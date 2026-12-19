@@ -341,6 +341,18 @@ class BotWizard(QDialog):
         self.stop_after_deals.setChecked(self.cfg["stop_after_deals"])
         if self.cfg["strategy"] != "POLYMARKET":
             form.addRow("Завершение работы", self.stop_after_deals)
+        if self.cfg["strategy"] == "VELES":
+            self.deal_limits = Fields(
+                {"deal_limit": self.cfg.get("deal_limit"),
+                 "max_active_deals": self.cfg.get("max_active_deals")},
+                [
+                    ("deal_limit", "Остановить бота после N сделок", "optional", (1, 100000)),
+                    ("max_active_deals", "Одновременных сделок (мультипарный бот: 1)",
+                     "optional", (1, 1000)),
+                ],
+            )
+            self.deal_limits.setObjectName("velesDealLimits")
+            form.addRow(self.deal_limits)
         layout.addWidget(w)
         layout.addWidget(
             label(
@@ -405,12 +417,28 @@ class BotWizard(QDialog):
             self.grid = Fields(
                 self.cfg["grid"],
                 [
+                    ("mode", "Тип сетки", "choice", [
+                        ("Классическая: якорь и шаг", "classic"),
+                        ("Как в Veles: диапазон и циклы по уровням", "veles")]),
                     (
                         "side",
                         "Направление",
                         "choice",
-                        [("LONG", "LONG"), ("SHORT", "SHORT")],
+                        [("LONG", "LONG"), ("SHORT", "SHORT"),
+                         ("NEUTRAL (только сетка Veles)", "NEUTRAL")],
                     ),
+                    ("deposit_usdt", "Veles: депозит, USDT", "float", (0.01, 1e9)),
+                    ("range_mode", "Veles: уровни", "choice", [
+                        ("Цена", "price"), ("Проценты от цены входа", "percent")]),
+                    ("lower", "Veles: нижняя цена", "float", (0, 1e12)),
+                    ("upper", "Veles: верхняя цена", "float", (0, 1e12)),
+                    ("lower_pct", "Veles: вниз от цены входа, %", "float", (0.001, 99.9)),
+                    ("upper_pct", "Veles: вверх от цены входа, %", "float", (0.001, 1000)),
+                    ("level_mode", "Veles: сетка задаётся", "choice", [
+                        ("Количеством ордеров", "count"), ("Шагом, %", "step")]),
+                    ("step_pct", "Veles: шаг между ордерами, %", "float", (0.01, 100)),
+                    ("exit_action", "Veles: после выхода по сигналу", "choice", [
+                        ("Остановить бота", "stop"), ("Начать новую сделку", "continue")]),
                     ("levels", "Количество уровней", "int", (1, 100)),
                     ("spacing_pct", "Шаг уровней, %", "float", (0.001, 20)),
                     ("order_usdt", "Номинал ордера, USDT", "float", (0.01, 1e9)),
@@ -424,6 +452,20 @@ class BotWizard(QDialog):
                 ],
             )
             layout.addWidget(self.grid)
+            self.grid_filters = {}
+            for key, title in (("entry", "Veles: условия входа в сделку"),
+                               ("exit_signal", "Veles: выход по сигналу")):
+                current = self.cfg["grid"].get(key)
+                enabled = QCheckBox(title)
+                enabled.setObjectName(f"gridFilter_{key}")
+                enabled.setChecked(current is not None)
+                editor = GroupEditor(current if current is not None
+                                     else group(condition("RSI", 50, ">", 1)))
+                editor.setEnabled(current is not None)
+                enabled.toggled.connect(editor.setEnabled)
+                layout.addWidget(enabled)
+                layout.addWidget(editor)
+                self.grid_filters[key] = (enabled, editor)
             layout.addStretch()
         elif strategy == "PUMP_DUMP":
             p = self.cfg["pump"]
@@ -888,8 +930,14 @@ class BotWizard(QDialog):
             sections=self.sections.value_data(),
             coin_overrides=deepcopy(self.coin_overrides),
         )
+        if hasattr(self, "deal_limits"):
+            limits = self.deal_limits.value_data()
+            for key in ("deal_limit", "max_active_deals"):
+                cfg[key] = None if limits[key] is None else int(round(limits[key]))
         if hasattr(self, "grid"):
             cfg["grid"] = self.grid.value_data()
+            for key, (enabled, editor) in getattr(self, "grid_filters", {}).items():
+                cfg["grid"][key] = editor.value_data() if enabled.isChecked() else None
         if hasattr(self, "pump"):
             cfg["pump"] = self.pump.value_data()
             cfg["pump"]["modes"] = [

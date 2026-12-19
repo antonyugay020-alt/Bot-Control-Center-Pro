@@ -10,6 +10,8 @@ from .margin import (MODEL, MarginUnavailable, entry_reason, margin_status,
                      pending_reserve, snapshot as margin_snapshot)
 from .liquidation import is_liquidating, status as liquidation_status
 from .shared_risk import allocation_reason
+from .control import deal_slot_reason
+from . import veles_grid
 from .trading import (
     add_order,
     available_margin,
@@ -493,6 +495,9 @@ class Veles:
             # wait for the independent entry timeframe to cross it again.
             handoff = key in handoff_targets
             bootstrap = key == startup_target
+            # Veles "Условия открытия сделки" switched off: a new deal opens
+            # as soon as the previous one has closed.
+            immediate = section.get("entry_mode") == "immediate"
             why = (
                 "Недостаточно истории"
                 if not result.available
@@ -508,7 +513,18 @@ class Veles:
                     "data_blocked": temporary,
                 })
                 continue
-            if (result.matched or handoff or bootstrap) and daily_ok(cfg, state, symbol, settings, now_ms):
+            wanted = result.matched or handoff or bootstrap or immediate
+            slot = deal_slot_reason(state) if wanted else None
+            if slot:
+                # Veles ignores other signals while the bot's deal slots are
+                # taken (multipair: one deal at a time; deal limit reached).
+                diagnostics.append({
+                    "section": section["label"], "reason": slot,
+                    "conditions": result.observations,
+                    "signal_matched": bool(result.matched),
+                })
+                continue
+            if wanted and daily_ok(cfg, state, symbol, settings, now_ms):
                 margin = capital_margin(cfg, state, settings)
                 anchor = ask if section["side"] == "LONG" else bid
                 order_plan = plan(settings["orders"], section["side"], anchor)
@@ -588,9 +604,9 @@ class Veles:
                             state["strategy"].setdefault("veles_bootstrapped", {})[symbol] = True
                     elif missing_margin_evidence():
                         preserve_current_rsi()
-            elif result.matched:
+            elif wanted:
                 why = "Дневной лимит убытка"
-            if (not result.matched and not handoff and not bootstrap
+            if (not result.matched and not handoff and not bootstrap and not immediate
                     and why == "Ожидание условий входа"):
                 why = startup_rsi_rejection(
                     cfg, state, symbol, section, bars, now_ms, startup_target
@@ -632,6 +648,9 @@ class Grid:
         g = merge(
             cfg["grid"], cfg["coin_overrides"].get(symbol, {}).get("parameters", {})
         )
+        if g.get("mode") == "veles":
+            return veles_grid.process(cfg, state, events, symbol, bars, bid, ask,
+                                      now_ms, settings, g, record_completed_exit)
         side = g["side"]
         sign = 1 if side == "LONG" else -1
         runtime = state["strategy"].setdefault(symbol, {})

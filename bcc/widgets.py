@@ -193,6 +193,13 @@ class ConditionRow(QFrame):
         self.ref_shift = spin(data.get("reference_shift", 0), 0, 500, True)
         for w in (self.op, self.reference, self.value):
             bottom.addWidget(w)
+        self.reverse = QCheckBox("Обратный сигнал")
+        self.reverse.setObjectName("conditionReverse")
+        self.reverse.setToolTip(
+            "Зеркальная логика фильтра: нижняя полоса становится верхней, "
+            "RSI 30 снизу вверх становится RSI 70 сверху вниз")
+        self.reverse.setChecked(bool(data.get("reverse")))
+        bottom.addWidget(self.reverse)
         self.reference_panel = QWidget()
         refs = QHBoxLayout(self.reference_panel)
         refs.setContentsMargins(0, 0, 0, 0)
@@ -278,6 +285,10 @@ class ConditionRow(QFrame):
         )
         if self.shift.value() or "shift" in d:
             d["shift"] = self.shift.value()
+        if self.reverse.isChecked():
+            d["reverse"] = True
+        else:
+            d.pop("reverse", None)
         if d["reference"] == "indicator":
             d.update(
                 reference_indicator=self.ref_ind.currentData(),
@@ -301,6 +312,11 @@ class GroupEditor(QWidget):
             data["operator"],
         )
         layout.addWidget(self.op)
+        self.hold = QCheckBox(
+            "Сигнал действует до конца своей свечи (совпадение разных интервалов)")
+        self.hold.setObjectName("groupHold")
+        self.hold.setChecked(bool(data.get("hold")))
+        layout.addWidget(self.hold)
         self.body = QVBoxLayout()
         layout.addLayout(self.body)
         for c in data["conditions"]:
@@ -354,6 +370,8 @@ class GroupEditor(QWidget):
             "operator": self.op.currentData(),
             "conditions": [r.value_data() for r in self.rows],
         }
+        if self.hold.isChecked():
+            data["hold"] = True
         if self.groups:
             data["groups"] = [editor.value_data() for _, editor in self.groups]
         return data
@@ -705,6 +723,11 @@ class SectionEditor(QWidget):
         self.side.setEnabled(not lock_side)
         form.addRow("Направление", self.side)
         form.addRow("Включена", self.enabled)
+        self.immediate = QCheckBox("Без условий: новая сделка сразу после закрытия")
+        self.immediate.setObjectName("sectionImmediateEntry")
+        self.immediate.setChecked(section.get("entry_mode") == "immediate")
+        if strategy == "VELES":
+            form.addRow("Условия открытия", self.immediate)
         layout.addLayout(form)
         tabs = QTabWidget()
         self.entry = GroupEditor(section["entry"])
@@ -737,6 +760,10 @@ class SectionEditor(QWidget):
             if self.override.isChecked()
             else {},
         )
+        if self.immediate.isChecked():
+            s["entry_mode"] = "immediate"
+        elif s.get("entry_mode") == "immediate":
+            s["entry_mode"] = "filters"
         return s
 
     def validate_data(self):

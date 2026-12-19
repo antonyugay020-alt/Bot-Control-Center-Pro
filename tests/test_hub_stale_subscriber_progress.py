@@ -26,7 +26,7 @@ def test_reincarnated_subscriber_does_not_starve_other_markets(tmp_path, mode):
     # Ensure the old incarnation is dequeued before the unrelated request.
     with registry._connect() as db:
         db.execute(
-            "UPDATE hub_subscriptions SET next_due=-10 WHERE k=?",
+            "UPDATE hub_subscriptions SET next_due=next_due-1000 WHERE k=?",
             (stale_key,),
         )
 

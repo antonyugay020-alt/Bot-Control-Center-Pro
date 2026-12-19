@@ -10,12 +10,22 @@ import logging
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from .ws_dispatch import ReconnectBackoff
 
 from .ws_quotes import StreamUnavailable
 
 from .ws_symbols import USDT_SYMBOL as _SYMBOL
+
+# Bybit pushes kline.1 rows only when the candle changes (1-60 s apart for
+# quiet coins). While the same ordered socket keeps delivering frames for other
+# symbols, a silent forming candle is unchanged, not lost. Confirmation never
+# crosses the candle's own minute: after its end a genuine row is required.
+KLINE_QUIET_CONFIRM_LAG_MS = 500
+KLINE_QUIET_MAX_SILENCE = 60.0
+# The Hub keeps a published candle for 0.75 s; re-publish quiet ones sooner.
+KLINE_QUIET_NOTIFY_INTERVAL = .5
+KLINE_QUIET_SWEEP_INTERVAL = .25
 
 
 @dataclass(frozen=True)
@@ -56,7 +66,10 @@ class BybitKlineWS:
             raise ValueError("invalid finalized candle candidate")
         self.retain_confirmed = retain_confirmed
         self._confirmed = {}
-        self._counts = dict(frames=0,confirmed_frames=0,invalid=0,
+        self._liveness = None  # (exchange ms, monotonic, generation)
+        self._notified = {}
+        self._next_quiet_sweep = 0.
+        self._counts = dict(quiet_notifications=0,frames=0,confirmed_frames=0,invalid=0,
                             retained=0,accepted=0,wrong_generation=0,
                             early_confirmation=0,subscription_acks=0,
                             wire_messages=0,wire_confirmed_rows=0,
@@ -105,6 +118,42 @@ class BybitKlineWS:
         self._socket = None
         self._candles.clear()
         self._confirmed.clear()
+        self._liveness = None
+        self._notified.clear()
+
+    def _quiet_due(self, now, current):
+        """Quiet confirmed candles to re-publish now (called locked)."""
+        if now < self._next_quiet_sweep or self._liveness is None:
+            return ()
+        self._next_quiet_sweep = now + KLINE_QUIET_SWEEP_INTERVAL
+        due = []
+        for symbol, candle in self._candles.items():
+            if (symbol == current or symbol not in self._symbols
+                    or candle.generation != self._generation
+                    or now - self._notified.get(symbol, -math.inf) < KLINE_QUIET_NOTIFY_INTERVAL
+                    or self._confirmed_candle(candle, now) is None):
+                continue
+            self._notified[symbol] = now
+            due.append(symbol)
+        self._counts["quiet_notifications"] += len(due)
+        return tuple(due)
+
+    def _confirmed_candle(self, candle, now):
+        """The candle advanced to the socket's proven delivery time, or None."""
+        live = self._liveness
+        if (live is None or live[2] != candle.generation or not self._connected
+                or candle.generation != self._generation
+                or not 0 <= now - candle.received_mono <= KLINE_QUIET_MAX_SILENCE
+                or not 0 <= now - live[1] <= self._max_age):
+            return None
+        at = live[0] - KLINE_QUIET_CONFIRM_LAG_MS
+        if at > candle.end_ms:
+            # The minute is over on the exchange clock: only a real row
+            # (normally the confirm=true close) may describe it.
+            return None
+        if at <= candle.message_ms:
+            return candle
+        return replace(candle, message_ms=at, received_mono=max(candle.received_mono, live[1]))
 
     def disconnect(self, *, generation=None):
         with self._lock:
@@ -185,9 +234,14 @@ class BybitKlineWS:
                     symbol not in self._symbols):
                 self._counts["wrong_generation"] += 1
                 return False
+            now = self._mono()
+            live = self._liveness
+            if live is None or live[2] != generation or ts > live[0]:
+                self._liveness = (ts, now, generation)
+            quiet = self._quiet_due(now, symbol)
             previous = self._candles.get(symbol)
             candle = Candle(symbol, start, end, op, hi, lo, cl, vol,
-                            confirmed, ts, self._mono(), generation)
+                            confirmed, ts, now, generation)
             # The forming-minute cursor and finalized historical evidence
             # have independent ordering. A late valid confirmation must
             # never roll the live candle backwards or disappear behind it.
@@ -204,15 +258,23 @@ class BybitKlineWS:
                       (previous.confirmed and not confirmed))))
             if not out_of_order:
                 self._candles[symbol] = candle
+                self._notified[symbol] = now
             elif not final_changed:
-                return False
-            self._counts["accepted"] += 1
+                candle = None
+            if candle is not None:
+                self._counts["accepted"] += 1
         if self.on_update is not None:
-            try:
-                self.on_update("kline1", symbol)
-            except Exception:
-                pass
-        return True
+            for name in quiet:
+                try:
+                    self.on_update("kline1", name)
+                except Exception:
+                    pass
+            if candle is not None:
+                try:
+                    self.on_update("kline1", symbol)
+                except Exception:
+                    pass
+        return candle is not None
 
     def transport_health(self):
         with self._lock:
@@ -232,8 +294,13 @@ class BybitKlineWS:
         with self._lock:
             candle = self._candles.get(symbol)
             if (not self._connected or candle is None or
-                    candle.generation != self._generation or
-                    not 0 <= self._mono() - candle.received_mono <= self._max_age or
+                    candle.generation != self._generation):
+                raise StreamUnavailable("Bybit minute candle absent or stale")
+            if symbol in self._symbols:
+                confirmed = self._confirmed_candle(candle, self._mono())
+                if confirmed is not None:
+                    candle = confirmed
+            if (not 0 <= self._mono() - candle.received_mono <= self._max_age or
                     not -5 <= self._wall() - candle.message_ms / 1000 <= self._max_age):
                 raise StreamUnavailable("Bybit minute candle absent or stale")
             return candle

@@ -25,7 +25,7 @@ def test_real_hub_receipts_report_reuse_and_rearm(central):
     assert client.request_once(url,query,priority=True)==key
     with cache.read_db() as db:
         after,due=db.execute('SELECT subscription_token,next_due FROM hub_subscriptions WHERE k=?',(key,)).fetchone()
-    assert after!=before and due==0
+    assert after!=before and due<0
     assert server.stats()['write_batches']==2
 
 

@@ -46,14 +46,17 @@ class PartialDeltaTests(unittest.TestCase):
         with self.assertRaises(StreamUnavailable):
             self.stream.quote("BTCUSDT")
 
-    def test_one_sided_deltas_do_not_refresh_other_side(self):
+    def test_one_sided_deltas_confirm_other_side_until_silence(self):
         self.assertTrue(self.snapshot())
         self.clock.wall += 1.9
         self.clock.mono += 1.9
         self.assertTrue(self.push("delta", {"bid1Price": "100.5"}))
         self.clock.wall += .2
         self.clock.mono += .2
-        self.assertFalse(self.push("delta", {"bid1Price": "100.6"}))
+        self.assertTrue(self.push("delta", {"bid1Price": "100.6"}))
+        self.assertEqual(self.stream.quote("BTCUSDT")[:2], (100.6, 101.0))
+        self.clock.wall += 2.1
+        self.clock.mono += 2.1
         with self.assertRaises(StreamUnavailable):
             self.stream.quote("BTCUSDT")
 

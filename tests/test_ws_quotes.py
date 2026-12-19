@@ -31,7 +31,7 @@ class StreamTests(unittest.TestCase):
         self.assertTrue(self.feed())
         self.assertEqual(self.stream.quote("BTCUSDT")[:2], (100.0, 101.0))
 
-    def test_partial_delta_keeps_independent_other_side_age(self):
+    def test_partial_delta_confirms_other_side_until_socket_silence(self):
         self.assertTrue(self.feed())
         self.clock.mono += 1
         self.clock.wall += 1
@@ -43,12 +43,17 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.stream.quote("BTCUSDT")[:2], (100.5, 101.))
         self.clock.mono += 1.1
         self.clock.wall += 1.1
-        # A new bid never renews the untouched ask that is now >2s old.
-        self.assertFalse(self.stream.ingest({
+        # Bybit omits unchanged fields: on the same live socket a new bid
+        # confirms the untouched ask instead of expiring it.
+        self.assertTrue(self.stream.ingest({
             "type": "delta", "topic": "tickers.BTCUSDT",
             "ts": int(self.clock.wall * 1000),
             "data": {"symbol": "BTCUSDT", "bid1Price": "100.6"},
         }, generation=self.generation))
+        self.assertEqual(self.stream.quote("BTCUSDT")[:2], (100.6, 101.))
+        # Silence on the socket itself still expires both sides.
+        self.clock.mono += 2.1
+        self.clock.wall += 2.1
         with self.assertRaises(StreamUnavailable):
             self.stream.quote("BTCUSDT")
 

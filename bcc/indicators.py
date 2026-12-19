@@ -546,7 +546,48 @@ class Evaluation:
     clocks: dict
 
 
-def evaluate(spec, bars, now_ms, clocks, *, fresh_only=True):
+_REVERSE_COMPARISON = {"cross_up": "cross_down", "cross_down": "cross_up",
+                       ">": "<", "<": ">", ">=": "<=", "<=": ">="}
+_REVERSE_INDICATOR = {"BB_LOWER": "BB_UPPER", "BB_UPPER": "BB_LOWER",
+                      "DONCHIAN_LOW": "DONCHIAN_HIGH", "DONCHIAN_HIGH": "DONCHIAN_LOW",
+                      "KELTNER_LOW": "KELTNER_HIGH", "KELTNER_HIGH": "KELTNER_LOW"}
+# Oscillators whose level is mirrored around the middle of their scale.
+_MIRROR_100 = {"RSI", "MFI", "STOCH", "STOCH_RSI", "CONNORS_RSI"}
+_MIRROR_ZERO = {"CCI", "CMO", "AO", "MACD", "MACD_LINE", "ROC", "PRICE_CHANGE", "BOP"}
+
+
+def reversed_condition(c):
+    """Veles "Обратный сигнал": the same filter read the other way round.
+
+    Bands swap lower/upper, the comparison direction flips and an oscillator
+    level is mirrored (RSI 30 -> 70, Williams %R -80 -> -20, CCI -100 -> 100).
+    """
+    r = dict(c)
+    r["comparison"] = _REVERSE_COMPARISON[c["comparison"]]
+    r["indicator"] = _REVERSE_INDICATOR.get(c["indicator"], c["indicator"])
+    if c.get("reference") == "indicator":
+        ref = c.get("reference_indicator", c["indicator"])
+        r["reference_indicator"] = _REVERSE_INDICATOR.get(ref, ref)
+    if c.get("reference") == "number":
+        if c["indicator"] in _MIRROR_100:
+            r["value"] = 100 - c["value"]
+        elif c["indicator"] == "WILLIAMS_R":
+            r["value"] = -100 - c["value"]
+        elif c["indicator"] in _MIRROR_ZERO:
+            r["value"] = -c["value"]
+    r.pop("reverse", None)
+    return r
+
+
+def evaluate(spec, bars, now_ms, clocks, *, fresh_only=True, hold=False):
+    """Evaluate a filter group.
+
+    ``hold`` (group key "hold", inherited by child groups) is the Veles rule
+    that a crossing found on a closed candle stays active until the next
+    candle of its own timeframe closes, so filters on different timeframes
+    can coincide (a 1 h crossing plus a later 5 m crossing).
+    """
+    hold = bool(spec.get("hold", hold))
     results = []
     observations = []
     next_clocks = dict(clocks)
@@ -554,7 +595,7 @@ def evaluate(spec, bars, now_ms, clocks, *, fresh_only=True):
     advanced = False
     for idx, child in enumerate(spec.get("groups", [])):
         key = "group:" + str(idx)
-        res = evaluate(child, bars, now_ms, clocks.get(key, {}), fresh_only=False)
+        res = evaluate(child, bars, now_ms, clocks.get(key, {}), fresh_only=False, hold=hold)
         results.append(res.matched)
         observations.extend(res.observations)
         next_clocks[key] = res.clocks
@@ -563,6 +604,8 @@ def evaluate(spec, bars, now_ms, clocks, *, fresh_only=True):
             c["trigger"] == "intrabar" for c in walk_conditions(child)
         )
     for idx, c in enumerate(spec["conditions"]):
+        if c.get("reverse"):
+            c = reversed_condition(c)
         frames = aggregate(bars, c["timeframe"], now_ms, c["trigger"])
         n = c["period"]
         key = str(idx)
@@ -654,7 +697,11 @@ def evaluate(spec, bars, now_ms, clocks, *, fresh_only=True):
                 if op == "cross_up"
                 else (old_delta > 0 >= delta)
             )
-            hit = hit and is_new
+            if hold and not is_new and c["trigger"] == "bar_close":
+                # Same closed candle as the stored crossing: still active.
+                hit = prior.get("hit_t") == timestamp
+            else:
+                hit = hit and is_new
         else:
             hit = {">": a > b, ">=": a >= b, "<": a < b, "<=": a <= b}[op]
         status.update(value=a, reference=b, matched=hit, available=True)
@@ -664,6 +711,8 @@ def evaluate(spec, bars, now_ms, clocks, *, fresh_only=True):
         advanced |= is_new
         if is_new:
             next_clocks[key] = {"t": timestamp, "delta": a - b}
+            if hold and cross and hit:
+                next_clocks[key]["hit_t"] = timestamp
     matched = all(results) if spec["operator"] == "AND" else any(results)
     available = bool(results) and (
         all(availability) if spec["operator"] == "AND" else any(availability)

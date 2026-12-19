@@ -921,7 +921,11 @@ class PublicData:
                             "Market Data Hub: WebSocket свеча не подтверждена")
                     return received(cached, "market_hub")
                 if time.monotonic() >= deadline:
-                    error = "Market Data Hub: нет свежего снимка (очередь или источник недоступен)"
+                    from .market_hub import MarketDataHub
+                    # Name the route so a soak log shows which request kind
+                    # timed out. Route label only, never symbols or prices.
+                    error = ("Market Data Hub: нет свежего снимка (очередь или источник недоступен)"
+                             " [" + MarketDataHub.route_name(url) + "]")
                     if ws_kline_tail:
                         raise WebSocketKlineUnavailable(error)
                     raise DataUnavailable(error)

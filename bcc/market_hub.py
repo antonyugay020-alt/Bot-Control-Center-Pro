@@ -21,6 +21,20 @@ from .hub_demand import enabled as central_demand_enabled
 from .public_wal import configure_writer, WriterTiming
 
 
+# Offset of the demand-arrival epoch used for waiting client demand in
+# hub_subscriptions.next_due (see HubRegistry._write_subscription). Any
+# value below zero is "due now"; its order is the arrival time.
+DEMAND_EPOCH = 1e10
+
+
+def queue_wait(next_due, now):
+    """Seconds a due row has waited, for either next_due encoding."""
+    if next_due is None or next_due == 0 or next_due > now:
+        return 0.0
+    since = next_due + DEMAND_EPOCH if next_due < 0 else next_due
+    return max(0.0, now - since)
+
+
 class HubRegistry:
     def __init__(self, path):
         self.path = Path(path)
@@ -375,10 +389,22 @@ class HubRegistry:
 
     @staticmethod
     def _write_subscription(db, row, now):
+        # Demand queue order (field soaks 2026-12-18). A new or re-armed
+        # request is stamped with its arrival time on a separate "demand
+        # epoch" (now - DEMAND_EPOCH, always negative). Rows a producer has
+        # finished carry ordinary positive deadlines. Consequences:
+        #  * waiting client demand is served before scheduled re-polls of
+        #    any route, and in arrival order among itself;
+        #  * re-arming an already waiting row keeps its place, so frequent
+        #    client renewals never push a row back (no FIFO collapse);
+        #  * ties are no longer broken by the hash key. With every re-armed
+        #    row at next_due=0 the same high-hash coins lost every tie and
+        #    never got candles under load (fourth field soak).
         key, url, encoded, lifetime, priority, force_due = row
         generation = uuid.uuid4().hex
+        arrival = now - DEMAND_EPOCH
         db.execute('''INSERT INTO hub_subscriptions(k,url,params,active_until,next_due,priority_until,subscription_token)
-          VALUES(?,?,?,?,0,?,?) ON CONFLICT(k) DO UPDATE SET
+          VALUES(?,?,?,?,?,?,?) ON CONFLICT(k) DO UPDATE SET
           active_until=max(hub_subscriptions.active_until,excluded.active_until),
           subscription_token=CASE
                          WHEN (?=1 AND hub_subscriptions.next_due>?)
@@ -395,15 +421,20 @@ class HubRegistry:
           next_due=CASE WHEN ?=1 OR hub_subscriptions.active_until<=?
                         OR hub_subscriptions.params<>excluded.params
                         OR hub_subscriptions.url<>excluded.url
-                        THEN 0 ELSE hub_subscriptions.next_due END,
+                        THEN CASE WHEN hub_subscriptions.next_due<0
+                                  AND hub_subscriptions.active_until>?
+                                  AND hub_subscriptions.params=excluded.params
+                                  AND hub_subscriptions.url=excluded.url
+                                  THEN hub_subscriptions.next_due ELSE excluded.next_due END
+                        ELSE hub_subscriptions.next_due END,
           last_error=CASE WHEN hub_subscriptions.active_until<=?
                           OR hub_subscriptions.params<>excluded.params
                           OR hub_subscriptions.url<>excluded.url
                           THEN '' ELSE hub_subscriptions.last_error END''',
-          (key, url, encoded, now + lifetime,
+          (key, url, encoded, now + lifetime, arrival,
            now + min(lifetime * 0.75, 90) if priority else 0,
            generation, int(force_due), now, now, now,
-           int(force_due), now, now))
+           int(force_due), now, now, now))
         return key
 
     def subscribe(self, url, params, *, lifetime=60, priority=False, force_due=False):
@@ -625,31 +656,12 @@ class HubRegistry:
                 (now,),
             ).fetchone() is not None
 
-    def due(self, limit=32, *, reserve_regular=0, exclude=(), include_priority=False,
-            include_generation=False, skip_ws_routes=(), history_lane=None,
-            repair_lane=None):
-        # Urgent position marks first, reserve slots for scans.
-        if history_lane is not None and type(history_lane) is not bool:
-            raise ValueError("Invalid REST history lane selector")
+    @staticmethod
+    def ws_skip_sql(skip_ws_routes):
+        """SQL filter for request shapes served by WebSocket, not REST.
 
-        if repair_lane is not None and (type(repair_lane) is not bool or history_lane is not True):
-            raise ValueError('Invalid canonical repair lane selector')
-
-        # Urgency belongs to a short renewable lease, not a permanent flag.
-        if type(include_generation) is not bool:
-            raise ValueError('Hub generation flag must be boolean')
-        if type(limit) is not int or limit < 1:
-            raise ValueError('Invalid due batch limit')
-        if type(reserve_regular) is not int or not 0 <= reserve_regular < limit:
-            raise ValueError('Invalid regular reservation')
-        # Exclude already running requests in SQL, not after LIMIT. Otherwise
-        # the same few due rows hide thousands of pending subscriptions and
-        # cause duplicate fetches whenever a slow HTTP request is in flight.
-        exclude = tuple(exclude)
-        if any(type(key) is not str for key in exclude) or len(exclude) > 64:
-            raise ValueError('Invalid in-flight Hub exclusion keys')
-        skip_sql = (' AND k NOT IN (' + ','.join('?' for _ in exclude) + ')') if exclude else ''
-        skip_ws_routes = tuple(skip_ws_routes)
+        The caller binds one ``url=?`` parameter per route, in order.
+        """
         ws_routes = frozenset({
             "https://api.bybit.com/v5/market/tickers",
             "https://api.bybit.com/v5/market/orderbook",
@@ -686,7 +698,35 @@ class HubRegistry:
                              "AND json_extract(params,'$.limit')=50")
                 clauses.append("NOT (url=? AND CASE WHEN json_valid(params) "
                                "THEN (" + shape + ") ELSE 0 END)")
-            skip_sql += ' AND ' + ' AND '.join(clauses)
+            return ' AND ' + ' AND '.join(clauses)
+        return ''
+
+    def due(self, limit=32, *, reserve_regular=0, exclude=(), include_priority=False,
+            include_generation=False, skip_ws_routes=(), history_lane=None,
+            repair_lane=None):
+        # Urgent position marks first, reserve slots for scans.
+        if history_lane is not None and type(history_lane) is not bool:
+            raise ValueError("Invalid REST history lane selector")
+
+        if repair_lane is not None and (type(repair_lane) is not bool or history_lane is not True):
+            raise ValueError('Invalid canonical repair lane selector')
+
+        # Urgency belongs to a short renewable lease, not a permanent flag.
+        if type(include_generation) is not bool:
+            raise ValueError('Hub generation flag must be boolean')
+        if type(limit) is not int or limit < 1:
+            raise ValueError('Invalid due batch limit')
+        if type(reserve_regular) is not int or not 0 <= reserve_regular < limit:
+            raise ValueError('Invalid regular reservation')
+        # Exclude already running requests in SQL, not after LIMIT. Otherwise
+        # the same few due rows hide thousands of pending subscriptions and
+        # cause duplicate fetches whenever a slow HTTP request is in flight.
+        exclude = tuple(exclude)
+        if any(type(key) is not str for key in exclude) or len(exclude) > 64:
+            raise ValueError('Invalid in-flight Hub exclusion keys')
+        skip_sql = (' AND k NOT IN (' + ','.join('?' for _ in exclude) + ')') if exclude else ''
+        skip_ws_routes = tuple(skip_ws_routes)
+        skip_sql += self.ws_skip_sql(skip_ws_routes)
         if history_lane is not None:
             # Filter BEFORE LIMIT, not after fetching the head of the
             # combined queue. Only this fixed allowlisted route is separated.
@@ -723,9 +763,26 @@ class HubRegistry:
             urgent = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
               WHERE active_until>? AND next_due<=? AND priority_until>?''' + skip_sql +
               urgent_order, (now, now, now, *exclude, *skip_ws_routes, limit-reserve_regular)).fetchall()
+            # Scanner entry candidates hold no position, so their tier renewal
+            # is ordinary demand. Ordered only by next_due, an expired tier
+            # row queued behind a backlog of overdue scanner candles and the
+            # 8s client wait ran out on every scan: DCA candidates kept
+            # four-minute-old tiers and never revalidated mark-price (field
+            # soak 2026-12-18). Rank ONLY risk tiers first here: each row is
+            # due about every two minutes. Quotes, books and instrument rows
+            # must not outrank candles in this class. Without split REST
+            # lanes an instruments-info row is re-due every second (its
+            # cache hit is cheap but takes a slot), so ranking quotes, books
+            # or instruments first starved every scanner and DCA candle
+            # (second and third field soaks, 2026-12-18).
+            regular_order = (
+                " ORDER BY CASE WHEN url="
+                "'https://api.bybit.com/v5/market/risk-limit'"
+                " THEN 0 ELSE 1 END, next_due,k LIMIT ?"
+            )
             regular = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
               WHERE active_until>? AND next_due<=? AND priority_until<=?''' + skip_sql +
-              ' ORDER BY next_due,k LIMIT ?', (now, now, now, *exclude, *skip_ws_routes, limit-len(urgent))).fetchall()
+              regular_order, (now, now, now, *exclude, *skip_ws_routes, limit-len(urgent))).fetchall()
             rows = [(row, True) for row in urgent] + [(row, False) for row in regular]
             if len(rows) < limit and len(urgent) == limit-reserve_regular:
                 more = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
@@ -805,6 +862,11 @@ class MarketDataHub:
         self._repair_recheck_due = 0.
         self._repair_scheduled = 0
         self._repair_completed = 0
+        # Aggregate REST dispatch counters per public route. Route names
+        # only: no symbols, prices or account data. Field soak logs need
+        # them to tell which request kind owns the shared Hub lanes.
+        self._route_stats_lock = threading.Lock()
+        self._route_stats = {}
         # WS -> SQLite publication evidence. Aggregate only: no symbols,
         # prices, account details, or exchange timestamp modifications.
         self._ws_publication_lock = threading.Lock()
@@ -1399,8 +1461,15 @@ class MarketDataHub:
         )
         if context is not None:
             context.position_mark = financial_priority
+        outcome = 'failed'
         try:
             result = self.source.get(url, params=params)
+            outcome = 'ok'
+        except BaseException as exc:
+            # Exception class only: never the message, which may carry a
+            # symbol or provider text.
+            outcome = 'failed:' + type(exc).__name__
+            raise
             if (getattr(self.source.shared,"central_repair",False)
                     and url=="https://api.bybit.com/v5/market/kline"
                     and type(params) is dict and params.get("interval")=="1"
@@ -1414,8 +1483,71 @@ class MarketDataHub:
                         self._repair_completed += 1
             return result
         finally:
+            self._count_route(url, urgent, outcome)
             if context is not None:
                 context.position_mark = previous
+
+    @staticmethod
+    def route_name(url):
+        """Short public route label for diagnostics, e.g. ``kline``."""
+        if type(url) is not str:
+            return 'unknown'
+        path = url.split('?', 1)[0].rstrip('/')
+        for prefix in ('/v5/market/', '/api/v3/'):
+            if prefix in path:
+                return path.split(prefix, 1)[1] or 'unknown'
+        return path.rsplit('/', 1)[-1] or 'unknown'
+
+    def _count_route(self, url, urgent, outcome):
+        name = ('urgent:' if urgent else 'regular:') + self.route_name(url)
+        reason = None
+        if outcome.startswith('failed:'):
+            outcome, reason = 'failed', outcome[7:][:40]
+        with self._route_stats_lock:
+            row = self._route_stats.setdefault(name, {'ok': 0, 'failed': 0})
+            row[outcome] += 1
+            if reason:
+                reasons = row.setdefault('reasons', {})
+                if reason in reasons or len(reasons) < 8:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+
+    def route_queue_health(self, now=None):
+        """Per-route dispatch counters plus the current due backlog.
+
+        ``oldest_wait`` is how long the oldest due row of that route has
+        waited for a REST lane, in seconds. It makes queue starvation of
+        one request kind visible in the soak log instead of only as a
+        generic client timeout.
+        """
+        with self._route_stats_lock:
+            dispatched = {name: {key: dict(value) if isinstance(value, dict) else value
+                                 for key, value in row.items()}
+                          for name, row in self._route_stats.items()}
+        backlog = {}
+        now = time.time() if now is None else now
+        try:
+            with self.registry._connect() as db:
+                # Rows served by WebSocket never wait for a REST lane; the
+                # fifth soak reported them as a 20-minute "backlog".
+                routes = self._websocket_queue_exclusions()
+                rows = db.execute(
+                    "SELECT url, priority_until>? AS urgent, COUNT(*), MIN(next_due) "
+                    "FROM hub_subscriptions WHERE active_until>? AND next_due<=?"
+                    + HubRegistry.ws_skip_sql(routes) +
+                    " GROUP BY url, priority_until>?",
+                    (now, now, now, *routes, now)).fetchall()
+        except sqlite3.Error:
+            rows = None
+        if rows is None:
+            backlog = None
+        else:
+            for url, urgent, count, oldest in rows:
+                name = ('urgent:' if urgent else 'regular:') + self.route_name(url)
+                entry = backlog.setdefault(name, {'due': 0, 'oldest_wait': 0.0})
+                entry['due'] += int(count)
+                entry['oldest_wait'] = max(entry['oldest_wait'],
+                                           round(queue_wait(oldest, now), 1))
+        return {'dispatched': dispatched, 'backlog': backlog}
 
     def _acknowledge(self, key, delay, error, *, token, generation):
         """Classify a fenced acknowledgement without confusing subscriber churn
@@ -1447,9 +1579,13 @@ class MarketDataHub:
             return 3600.
         delay = 2. if failed else 120. if '/risk-limit' in url else .25 if 'orderbook' in url or '/book' in url else 1.
         cap = delay
-        if not failed and self._history_pool is not None:
+        if not failed:
             # Only an existing cache row proves a long metadata deadline.
-            # Missing rows keep the original short retry interval.
+            # Missing rows keep the original short retry interval. This
+            # holds with or without split REST lanes: re-polling a cached
+            # instruments row every second returns the identical snapshot
+            # but took a whole urgent lane about 11 times a second in the
+            # fourth field soak.
             if '/instruments-info' in url:
                 cap = 3600.
             elif '/funding/history' in url:

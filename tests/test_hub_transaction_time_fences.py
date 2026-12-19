@@ -123,7 +123,7 @@ def test_renewal_rotates_expired_subscription_generation_at_commit(queued_regist
         ).fetchone()
     assert generation != previous
     assert active_until == pytest.approx(1015)
-    assert next_due == 0
+    assert next_due < 0  # waiting demand, stamped with its arrival
     assert priority_until == pytest.approx(1012.5)
 
 

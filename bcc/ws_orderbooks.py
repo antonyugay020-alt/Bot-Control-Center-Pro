@@ -19,6 +19,8 @@ from .ws_recovery import SnapshotRecovery
 from .ws_quotes import StreamUnavailable
 
 from .ws_symbols import USDT_SYMBOL as _VALID
+from .ws_quotes import (QUIET_CONFIRM_LAG_MS, QUIET_MAX_SILENCE, QUIET_REFRESH_AFTER,
+                        QUIET_NOTIFY_INTERVAL, QUIET_SWEEP_INTERVAL)
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,14 @@ class BybitOrderbookWS:
         self._snapshot_recovery = SnapshotRecovery()
         self._priority_symbols = frozenset()
         self._refresh_backlog = 0
+        # Same-socket confirmation of quiet books (see ws_quotes QUIET_*):
+        # orderbook deltas are pushed only on change, so silence on one topic
+        # while the ordered socket keeps delivering other topics is "unchanged".
+        self._liveness = None  # (exchange ms, monotonic, generation)
+        self._resubscribed = {}
+        self._notified = {}
+        self._next_quiet_sweep = 0.
+        self._quiet_notifications = 0
         self._verified_book_events = 0
         self._verified_book_snapshots = 0
         self._refresh_topics_sent = 0
@@ -123,6 +133,34 @@ class BybitOrderbookWS:
         self._refresh_due.clear()
         self._snapshot_recovery.clear()
         self._refresh_backlog = 0
+        self._liveness = None
+        self._resubscribed.clear()
+        self._notified.clear()
+
+    def _confirmed_at(self, book, now):
+        """(exchange seconds, monotonic) proven for an unchanged book."""
+        live = self._resubscribed.get(book.symbol, self._liveness)
+        if (live is None or live[2] != book.generation or not self._connected
+                or book.generation != self._generation
+                or not 0 <= now - book.received_mono <= QUIET_MAX_SILENCE):
+            return book.ts, book.received_mono
+        return (max(book.ts, (live[0] - QUIET_CONFIRM_LAG_MS) / 1000),
+                max(book.received_mono, live[1]))
+
+    def _quiet_due(self, now, current):
+        if now < self._next_quiet_sweep or self._liveness is None:
+            return ()
+        self._next_quiet_sweep = now + QUIET_SWEEP_INTERVAL
+        due = []
+        for symbol, book in self._books.items():
+            if (symbol == current or symbol not in self._symbols
+                    or book.generation != self._generation
+                    or now - self._notified.get(symbol, -math.inf) < QUIET_NOTIFY_INTERVAL):
+                continue
+            self._notified[symbol] = now
+            due.append(symbol)
+        self._quiet_notifications += len(due)
+        return tuple(due)
 
     def disconnect(self, *, generation=None):
         with self._lock:
@@ -194,6 +232,24 @@ class BybitOrderbookWS:
                 if self._connected and generation == self._generation:
                     self._books.pop(symbol, None)
             return False
+        quiet = ()
+        with self._lock:
+            if (not self._connected or generation != self._generation
+                    or symbol not in self._symbols):
+                return False
+            now = self._mono()
+            live = self._liveness
+            if live is None or live[2] != generation or stamp > live[0]:
+                self._liveness = (stamp, now, generation)
+            if kind == "snapshot":
+                self._resubscribed.pop(symbol, None)
+            quiet = self._quiet_due(now, symbol)
+        for name in quiet:
+            if self.on_update is not None:
+                try:
+                    self.on_update("depth50", name)
+                except Exception:
+                    pass
         with self._lock:
             if (not self._connected or generation != self._generation
                     or symbol not in self._symbols):
@@ -226,6 +282,7 @@ class BybitOrderbookWS:
                     new.received_mono + 1.0,
                 )
             self._books[symbol] = new
+            self._notified[symbol] = new.received_mono
             self._verified_book_events += 1
             if kind == "snapshot":
                 self._verified_book_snapshots += 1
@@ -238,7 +295,11 @@ class BybitOrderbookWS:
         return True
 
     def refresh_stale_books(self, symbols):
-        """Recover quiet depth through new WS events, never retimestamp depth."""
+        """Recover long-silent depth through new WS snapshots.
+
+        Unchanged depth is confirmed by the ordered socket (see
+        _confirmed_at); a real snapshot is still requested once a book's own
+        silence reaches QUIET_REFRESH_AFTER."""
         if (not isinstance(symbols, (tuple, list, set)) or
                 any(type(s) is not str or not _VALID.fullmatch(s) for s in symbols)):
             raise ValueError("invalid book refresh symbols")
@@ -255,9 +316,11 @@ class BybitOrderbookWS:
                                self._refresh_due.get(s, 0), s),
             ):
                 book = self._books.get(symbol)
-                fresh = (book is not None and book.generation == self._generation
-                         and 0 <= now - book.received_mono < lead_age
-                         and -.5 <= wall - book.ts < lead_age)
+                fresh = False
+                if book is not None and book.generation == self._generation:
+                    at, seen = self._confirmed_at(book, now)
+                    fresh = (0 <= now - seen < lead_age and -.5 <= wall - at < lead_age
+                             and now - book.received_mono < QUIET_REFRESH_AFTER)
                 if self._snapshot_recovery.waiting(symbol, now):
                     continue
                 if fresh or now < self._refresh_due.get(symbol, 0):
@@ -267,6 +330,8 @@ class BybitOrderbookWS:
                     continue
                 stale.append(symbol)
                 self._snapshot_recovery.begin(symbol, now, (book.ts if book is not None else -1,))
+                if self._liveness is not None and self._liveness[2] == self._generation:
+                    self._resubscribed.setdefault(symbol, self._liveness)
                 self._refresh_due[symbol] = now + 1.0
             self._refresh_backlog = deferred
             if not stale:
@@ -295,6 +360,7 @@ class BybitOrderbookWS:
                         snapshot_topics_requested=self._refresh_topics_sent,
                         snapshot_batches_requested=self._refresh_batches_sent,
                         snapshot_send_failures=self._refresh_send_failures,
+                        quiet_notifications=self._quiet_notifications,
                         connections_opened=self._connections_opened,
                         **self._snapshot_recovery.stats())
 
@@ -302,14 +368,17 @@ class BybitOrderbookWS:
         with self._lock:
             book = self._books.get(symbol)
             if (not self._connected or book is None or
-                    book.generation != self._generation or
-                    not 0 <= self._mono() - book.received_mono <= self._max_age or
-                    not -0.5 <= self._wall() - book.ts <= self._max_age):
+                    book.generation != self._generation):
+                raise StreamUnavailable("Bybit orderbook absent or stale")
+            # An unchanged book is dated by the socket's proven delivery time.
+            at, seen = self._confirmed_at(book, self._mono())
+            if (not 0 <= self._mono() - seen <= self._max_age or
+                    not -0.5 <= self._wall() - at <= self._max_age):
                 raise StreamUnavailable("Bybit orderbook absent or stale")
             return {
                 "bids": [list(level) for level in book.bids],
                 "asks": [list(level) for level in book.asks],
-                "ts": book.ts,
+                "ts": at,
                 "u": book.update_id,
                 "seq": book.sequence,
             }
