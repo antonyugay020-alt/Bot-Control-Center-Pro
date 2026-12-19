@@ -60,7 +60,11 @@ def display_market_status(status, process, now=None):
     pressure = health.get('scheduler_pressure')
     if (isinstance(pressure, dict) and pressure.get('entry_admission_paused', pressure.get('scan_paused'))
             and pressure.get('unmarked_priority', 0) > 0):
-        return 'Работает · нет свежих цен открытых позиций; новые входы приостановлены'
+        names = pressure.get('unmarked_symbols')
+        names = [n for n in names if isinstance(n, str)][:5] if isinstance(names, list) else []
+        return ('Работает · нет свежих цен открытых позиций'
+                + (' (' + ', '.join(names) + ')' if names else '')
+                + '; новые входы приостановлены')
     current = health.get('unavailable_symbols')
     has_errors = bool(current) if isinstance(current,dict) else bool(health.get('market_errors'))
     untradable = health.get('untradable_symbols')

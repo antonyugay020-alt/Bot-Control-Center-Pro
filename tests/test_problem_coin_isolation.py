@@ -111,3 +111,36 @@ def test_most_coins_failing_is_still_a_bot_wide_market_data_error():
     # No completed tick for over 15 s stays the strongest warning.
     assert display_market_status('Работает', {'market_health': health}, now=200) == \
         'Работает · нет свежих рыночных данных'
+
+
+def _held_state(age):
+    from bcc.market_clock import observed_quote
+    store_state = {'positions': {'HELDUSDT:s': {'symbol': 'HELDUSDT', 'opened': 0}},
+                   'pending': {}, 'funding_archive': {}, 'strategy': {},
+                   'marks': {'HELDUSDT': observed_quote(
+                       {'bid': 1.0, 'ask': 1.0, 'at': time.time() - age})}}
+    return store_state
+
+
+def test_a_held_quote_a_few_seconds_old_does_not_pause_the_whole_bot(tmp_path):
+    # Anton, 2026-12-19: "нет свежих цен открытых позиций" kept appearing
+    # with 19 positions. A 3 s jitter on one held quote paused discovery and
+    # the status for the whole bot, while entries are fenced only at 15 s.
+    scheduler, store, attempts = _scheduler(tmp_path, ())
+    try:
+        scheduler.collect(_held_state(5), timeout=.02)
+        pressure = scheduler.last_pressure
+        assert pressure['entry_admission_paused'] is False
+        assert pressure['unmarked_priority'] == 0
+        assert display_market_status('Работает', {'market_health': {
+            'last_completed_utc': 100, 'scheduler_pressure': pressure}}, now=100) == 'Работает'
+
+        scheduler.collect(_held_state(20), timeout=.02)
+        pressure = scheduler.last_pressure
+        assert pressure['entry_admission_paused'] is True
+        assert pressure['unmarked_symbols'] == ['HELDUSDT']
+        assert display_market_status('Работает', {'market_health': {
+            'last_completed_utc': 100, 'scheduler_pressure': pressure}}, now=100) == \
+            'Работает · нет свежих цен открытых позиций (HELDUSDT); новые входы приостановлены'
+    finally:
+        scheduler.close()

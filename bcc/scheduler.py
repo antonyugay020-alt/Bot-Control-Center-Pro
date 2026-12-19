@@ -517,6 +517,16 @@ class MarketScheduler:
         marks = state.get('marks', {})
         risk_mode = any(not quote_is_recent(marks.get(symbol), maximum=3)
                         for symbol in priority_set)
+        # Anton's fleet, 2026-12-19: with 19 positions, a single held quote
+        # passing 3 s for a moment (normal pipeline jitter on Windows) paused
+        # discovery for the whole bot and showed "нет свежих цен открытых
+        # позиций; новые входы приостановлены", although process_tick blocks
+        # entries only after 15 s. The 3 s mark still triggers the fast
+        # mark-only recovery for positions; the portfolio-wide pause and its
+        # status now use the same 15 s bound as the actual entry fence.
+        unmarked = sorted(symbol for symbol in priority_set
+                          if not quote_is_recent(marks.get(symbol)))
+        entry_paused = bool(unmarked)
         # A reserved trickle of scanning must remain available: it can
         # produce history/snapshots but cannot admit trades while marks are
         # missing (process_tick's portfolio-wide _entry_blocked guard).
@@ -525,11 +535,11 @@ class MarketScheduler:
         self.last_pressure = {
             'configured_symbols': len(self.cfg['symbols']),
             'priority_symbols': len(priority),
-            'unmarked_priority': sum(not quote_is_recent(marks.get(s), maximum=3)
-                                     for s in priority_set),
+            'unmarked_priority': len(unmarked),
+            'unmarked_symbols': unmarked[:5],
             'scan_paused': False,
-            'entry_admission_paused': risk_mode,
-            'scan_throttled': risk_mode,
+            'entry_admission_paused': entry_paused,
+            'scan_throttled': entry_paused,
             'quarantined_symbols': sum(count >= self.QUARANTINE_AFTER
                                        for count in self._scan_failures.values()),
         }
@@ -871,7 +881,7 @@ class MarketScheduler:
                     break
         discovered = False
         for _ in range(len(scan)):
-            if len(self.jobs) + sum(not lane for _, lane in self._retry_jobs.values()) >= self.capacity or (risk_mode and admitted_scans >= 1):
+            if len(self.jobs) + sum(not lane for _, lane in self._retry_jobs.values()) >= self.capacity or (entry_paused and admitted_scans >= 1):
                 break
             symbol = scan[self.cursor % len(scan)]
             self.cursor = (self.cursor + 1) % len(scan)
