@@ -147,3 +147,78 @@ def test_cached_metadata_is_not_repolled_every_second_without_split_lanes(tmp_pa
         assert hub._refresh_delay(BASE + "instruments-info", {"category": "linear", "symbol": "ETHUSDT"}) == 1.
     finally:
         hub.close()
+
+
+# Anton's own fleet, 2026-12-19: about 850 coins in 10 bots.
+
+def _set(path, symbol, **values):
+    sets = ",".join(f"{name}=?" for name in values)
+    with sqlite3.connect(path) as db:
+        db.execute(f"UPDATE hub_subscriptions SET {sets} WHERE params LIKE ?",
+                   (*values.values(), f'%"{symbol}"%'))
+
+
+def _next_due(path, symbol):
+    with sqlite3.connect(path) as db:
+        return db.execute("SELECT next_due FROM hub_subscriptions WHERE params LIKE ?",
+                          (f'%"{symbol}"%',)).fetchone()[0]
+
+
+def test_abandoned_demand_is_served_after_demand_whose_client_still_waits(tmp_path):
+    from bcc.market_hub import DEMAND_PATIENCE
+    path = tmp_path / "market.sqlite"
+    registry = HubRegistry(path)
+    url, make = KINDS["kline"]
+    registry.request_once(url, make("GONEUSDT"))
+    registry.request_once(url, make("WAITUSDT"))
+    # The first client gave up long ago; its row still sits in the queue.
+    _set(path, "GONEUSDT", next_due=time.time() - DEMAND_PATIENCE - 5 - DEMAND_EPOCH)
+
+    assert _symbols(registry.due(2)) == ["WAITUSDT", "GONEUSDT"]
+
+
+def test_a_new_request_restamps_demand_older_than_the_client_wait(tmp_path):
+    from bcc.market_hub import DEMAND_PATIENCE
+    path = tmp_path / "market.sqlite"
+    registry = HubRegistry(path)
+    url, make = KINDS["kline"]
+    registry.request_once(url, make("BACKUSDT"))
+    old = time.time() - DEMAND_PATIENCE - 5 - DEMAND_EPOCH
+    _set(path, "BACKUSDT", next_due=old)
+    registry.request_once(url, make("OTHERUSDT"))
+    time.sleep(.002)
+    registry.request_once(url, make("BACKUSDT"))
+
+    assert _next_due(path, "BACKUSDT") > old
+    assert _symbols(registry.due(2)) == ["OTHERUSDT", "BACKUSDT"]
+
+
+@pytest.mark.parametrize("kind", ["instruments-info", "funding", "orderbook"])
+def test_overdue_failed_or_scheduled_row_becomes_demand_when_its_subscriber_renews(tmp_path, kind):
+    path = tmp_path / "market.sqlite"
+    registry = HubRegistry(path)
+    _arm(registry, kind, "STUCKUSDT")
+    # A failed fetch (or a finished re-poll) left a positive deadline.
+    _set(path, "STUCKUSDT", next_due=time.time() - 40, last_error="Общий лимит запросов")
+    url, make = KINDS["kline"]
+    for index in range(4):
+        registry.request_once(url, make(f"C{index}USDT"))
+    assert _symbols(registry.due(1)) == ["C0USDT"]  # before renewal: behind demand
+
+    _arm(registry, kind, "STUCKUSDT")  # the bot renews its subscription
+
+    assert _next_due(path, "STUCKUSDT") < 0
+    assert "STUCKUSDT" in _symbols(registry.due(5))
+
+
+def test_failed_row_keeps_its_retry_delay_until_it_is_due(tmp_path):
+    path = tmp_path / "market.sqlite"
+    registry = HubRegistry(path)
+    _arm(registry, "instruments-info", "WAITUSDT")
+    retry_at = time.time() + 2
+    _set(path, "WAITUSDT", next_due=retry_at, last_error="Общий лимит запросов")
+
+    _arm(registry, "instruments-info", "WAITUSDT")
+
+    assert _next_due(path, "WAITUSDT") == pytest.approx(retry_at)
+    assert registry.due(5) == []

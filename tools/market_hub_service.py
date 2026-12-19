@@ -35,7 +35,11 @@ def main():
     p.add_argument('--ready-file', default=None)
     p.add_argument('--ready-token', default=None)
     p.add_argument('--poll', type=float, default=.1)
-    p.add_argument('--concurrency', type=int, default=6)
+    # Anton's fleet (2026-12-19, about 850 coins in 10 bots) needed more
+    # REST lanes than six: the soak measured about 8 requests per second
+    # with six lanes, far below the shared 48/s Bybit budget for ordinary
+    # requests. Twelve lanes doubled throughput in the offline replay.
+    p.add_argument('--concurrency', type=int, default=12)
     p.add_argument('--idle-exit', type=float, default=90.0,
                    help='Exit after this many seconds without active clients; 0 disables')
     args = p.parse_args()

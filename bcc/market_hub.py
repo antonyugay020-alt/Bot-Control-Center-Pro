@@ -25,6 +25,8 @@ from .public_wal import configure_writer, WriterTiming
 # hub_subscriptions.next_due (see HubRegistry._write_subscription). Any
 # value below zero is "due now"; its order is the arrival time.
 DEMAND_EPOCH = 1e10
+# A client waits at most 8 s for a Hub snapshot (bcc.market PublicData.get).
+DEMAND_PATIENCE = 8.0
 
 
 def queue_wait(next_due, now):
@@ -400,6 +402,17 @@ class HubRegistry:
         #  * ties are no longer broken by the hash key. With every re-armed
         #    row at next_due=0 the same high-hash coins lost every tie and
         #    never got candles under load (fourth field soak).
+        # Anton's 850-coin fleet (2026-12-19) added two rules:
+        #  * a waiting row keeps its place only for DEMAND_PATIENCE seconds,
+        #    the client's bounded wait. Older demand has lost its client; a
+        #    new request or renewal re-stamps it, and due() serves it after
+        #    fresh demand. Serving abandoned rows first is the classic FIFO
+        #    overload collapse: every fetch arrives after its client left;
+        #  * an overdue finished row (failed retry or expired scheduled
+        #    re-poll) whose subscriber renews becomes demand again. As a
+        #    positive deadline it waited behind all candle demand: instrument
+        #    rows of three bots failed once at start and then waited for
+        #    minutes, so none of their coins had executable prices.
         key, url, encoded, lifetime, priority, force_due = row
         generation = uuid.uuid4().hex
         arrival = now - DEMAND_EPOCH
@@ -425,7 +438,12 @@ class HubRegistry:
                                   AND hub_subscriptions.active_until>?
                                   AND hub_subscriptions.params=excluded.params
                                   AND hub_subscriptions.url=excluded.url
+                                  AND hub_subscriptions.next_due>=?
                                   THEN hub_subscriptions.next_due ELSE excluded.next_due END
+                        WHEN hub_subscriptions.next_due>0 AND hub_subscriptions.next_due<=?
+                        THEN excluded.next_due
+                        WHEN hub_subscriptions.next_due<0 AND hub_subscriptions.next_due<?
+                        THEN excluded.next_due
                         ELSE hub_subscriptions.next_due END,
           last_error=CASE WHEN hub_subscriptions.active_until<=?
                           OR hub_subscriptions.params<>excluded.params
@@ -434,7 +452,8 @@ class HubRegistry:
           (key, url, encoded, now + lifetime, arrival,
            now + min(lifetime * 0.75, 90) if priority else 0,
            generation, int(force_due), now, now, now,
-           int(force_due), now, now, now))
+           int(force_due), now, now, arrival - DEMAND_PATIENCE, now,
+           arrival - DEMAND_PATIENCE, now))
         return key
 
     def subscribe(self, url, params, *, lifetime=60, priority=False, force_due=False):
@@ -750,7 +769,8 @@ class HubRegistry:
             "WHEN url IN ("
             "'https://api.bybit.com/v5/market/tickers',"
             "'https://api.bybit.com/v5/market/orderbook'"
-            ") THEN 1 ELSE 2 END, next_due,k LIMIT ?"
+            ") THEN 1 ELSE 2 END, "
+            "CASE WHEN next_due<0 AND next_due<? THEN 1 ELSE 0 END, next_due,k LIMIT ?"
         )
         with self._connect() as db:
             # All three selections must observe one WAL read snapshot.
@@ -760,9 +780,11 @@ class HubRegistry:
             # SQLite writer reservation; end the read before validation.
             db.execute('BEGIN')
             now = time.time()
+            # Demand older than the client's bounded wait has lost its client.
+            stale = now - DEMAND_EPOCH - DEMAND_PATIENCE
             urgent = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
               WHERE active_until>? AND next_due<=? AND priority_until>?''' + skip_sql +
-              urgent_order, (now, now, now, *exclude, *skip_ws_routes, limit-reserve_regular)).fetchall()
+              urgent_order, (now, now, now, *exclude, *skip_ws_routes, stale, limit-reserve_regular)).fetchall()
             # Scanner entry candidates hold no position, so their tier renewal
             # is ordinary demand. Ordered only by next_due, an expired tier
             # row queued behind a backlog of overdue scanner candles and the
@@ -778,17 +800,18 @@ class HubRegistry:
             regular_order = (
                 " ORDER BY CASE WHEN url="
                 "'https://api.bybit.com/v5/market/risk-limit'"
-                " THEN 0 ELSE 1 END, next_due,k LIMIT ?"
+                " THEN 0 ELSE 1 END, "
+                "CASE WHEN next_due<0 AND next_due<? THEN 1 ELSE 0 END, next_due,k LIMIT ?"
             )
             regular = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
               WHERE active_until>? AND next_due<=? AND priority_until<=?''' + skip_sql +
-              regular_order, (now, now, now, *exclude, *skip_ws_routes, limit-len(urgent))).fetchall()
+              regular_order, (now, now, now, *exclude, *skip_ws_routes, stale, limit-len(urgent))).fetchall()
             rows = [(row, True) for row in urgent] + [(row, False) for row in regular]
             if len(rows) < limit and len(urgent) == limit-reserve_regular:
                 more = db.execute('''SELECT k,url,params,subscription_token FROM hub_subscriptions
                   WHERE active_until>? AND next_due<=? AND priority_until>?''' + skip_sql +
                   urgent_order + ' OFFSET ?',
-                  (now,now,now,*exclude,*skip_ws_routes,limit-len(rows),len(urgent))).fetchall()
+                  (now,now,now,*exclude,*skip_ws_routes,stale,limit-len(rows),len(urgent))).fetchall()
                 rows.extend((row, True) for row in more)
         # Older Hub databases can contain subscriptions admitted before the
         # shared public-route policy existed. Revalidate at dequeue as well as
@@ -1830,7 +1853,21 @@ class MarketDataHub:
         )
         regular_inflight = sum(not item[2] for item in self._inflight.values())
         urgent_inflight = len(self._inflight) - regular_inflight
-        urgent_available = any(item[3] for item in available)
+        kline_url = 'https://api.bybit.com/v5/market/kline'
+        urgent_kline_inflight = sum(1 for item in self._inflight.values()
+                                    if item[2] and item[1] == kline_url)
+        # Held-position candles are urgent for ordering but not financial
+        # mark/risk work. On Anton's fleet (850 coins, 20+ open positions)
+        # their one-second tails kept three of six lanes busy, and because
+        # any waiting held candle counted as "urgent available", regular
+        # work stayed capped at two lanes: scanner candles and instrument
+        # rows waited longer than the client's bounded wait. Held candles
+        # now take at most two lanes while regular work waits, and a held
+        # candle blocked by that cap no longer holds regular work at two.
+        held_history_cap = max(2, self.max_workers // 3)
+        urgent_available = any(item[3] and (item[1] != kline_url
+                                            or urgent_kline_inflight < held_history_cap)
+                               for item in available)
         regular_available = any(not item[3] for item in available)
         # Three independent obligations must coexist under mixed load:
         # (1) financial mark/risk work, (2) two background candle lanes on
@@ -1862,6 +1899,9 @@ class MarketDataHub:
             # This does not stop single-worker Hub progress.
             financial_urgent = (is_urgent and
                 url != 'https://api.bybit.com/v5/market/kline')
+            if (is_urgent and not financial_urgent and regular_available
+                    and urgent_kline_inflight >= held_history_cap):
+                continue
             if self.max_workers > 2 and free == 1 and not financial_urgent:
                 continue
             if not is_urgent and regular_inflight >= self.max_workers - 1:
@@ -1876,6 +1916,7 @@ class MarketDataHub:
                                    self._leader_token, generation, params)
             urgent_inflight += bool(is_urgent)
             regular_inflight += not is_urgent
+            urgent_kline_inflight += bool(is_urgent and url == kline_url)
             free -= 1
         return results
 

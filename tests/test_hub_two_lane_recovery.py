@@ -70,3 +70,70 @@ def test_two_background_history_lanes_progress_under_continuous_position_marks(t
     finally:
         release.set()
         hub.close()
+
+
+def test_held_candles_take_at_most_two_lanes_while_regular_work_waits(tmp_path):
+    # Anton's fleet, 2026-12-19: held-position candle tails kept three of six
+    # lanes and capped scanner candles and instrument rows at two.
+    path = tmp_path / "public-hub.sqlite"
+    registry = HubRegistry(path)
+    for i in range(10):
+        registry.subscribe(KLINE, {"category": "linear", "symbol": f"HELD{i}USDT",
+                                   "interval": "1", "limit": 10}, priority=True)
+    for i in range(10):
+        registry.subscribe(KLINE, {"category": "linear", "symbol": f"SCAN{i}USDT",
+                                   "interval": "1", "limit": 10})
+    release = threading.Event()
+
+    class Source:
+        shared = object()
+
+        def get(self, url, params=None):
+            assert release.wait(15), "Synthetic request was not released"
+
+        def close(self):
+            pass
+
+    hub = MarketDataHub(path, Source(), max_workers=6)
+    try:
+        for _ in range(5):
+            hub.poll_nonblocking()
+            time.sleep(.01)
+        inflight = list(hub._inflight.values())
+        held = sum(1 for item in inflight if item[2])
+        regular = len(inflight) - held
+        assert held == 2
+        assert regular == 3
+        assert len(inflight) == 5  # one lane stays free for a new mark or tier
+    finally:
+        release.set()
+        hub.close()
+
+
+def test_held_candles_still_use_every_lane_when_nothing_else_waits(tmp_path):
+    path = tmp_path / "public-hub.sqlite"
+    registry = HubRegistry(path)
+    for i in range(10):
+        registry.subscribe(KLINE, {"category": "linear", "symbol": f"HELD{i}USDT",
+                                   "interval": "1", "limit": 10}, priority=True)
+    release = threading.Event()
+
+    class Source:
+        shared = object()
+
+        def get(self, url, params=None):
+            assert release.wait(15), "Synthetic request was not released"
+
+        def close(self):
+            pass
+
+    hub = MarketDataHub(path, Source(), max_workers=6)
+    try:
+        for _ in range(5):
+            hub.poll_nonblocking()
+            time.sleep(.01)
+        # One slot stays free for financial urgent work, as before.
+        assert sum(1 for item in hub._inflight.values() if item[2]) == 5
+    finally:
+        release.set()
+        hub.close()
