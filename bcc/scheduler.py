@@ -77,6 +77,12 @@ class MarketScheduler:
         # Failed discovery needs a bounded retry lane: otherwise its next
         # attempt waits for the cursor to traverse an entire large universe.
         self._scan_retries = OrderedDict()
+        # Problem coins (2026-12-19, Anton's fleet): a scanner coin that keeps
+        # failing (delisted, no data, provider refusals) is parked with a
+        # growing pause instead of re-entering the fast retry lane, so it
+        # cannot take scan slots from the working coins. Positions are never
+        # parked: they stay on their own priority lane.
+        self._scan_failures = {}
         self._scan_retry_active = set()
         self._scan_retry_turn = True
         self.risk_pool = None
@@ -127,6 +133,31 @@ class MarketScheduler:
         """
         if symbol in self.cfg['symbols']:
             self._scan_retries.setdefault(symbol, time.monotonic() + max(.05, self.period))
+
+    QUARANTINE_AFTER = 3          # consecutive failed scanner ticks
+    QUARANTINE_FIRST = 30.0       # seconds; doubles up to QUARANTINE_MAX
+    QUARANTINE_MAX = 600.0
+
+    def _scan_failed(self, symbol, error):
+        """Fast retry for a fresh failure; a growing pause for a problem coin."""
+        from .market_health import NOT_TRADABLE_PREFIX
+        count = self._scan_failures.get(symbol, 0) + 1
+        if isinstance(error, str) and error.startswith(NOT_TRADABLE_PREFIX):
+            # The exchange itself says the coin does not trade: no quick retry.
+            count = max(count, self.QUARANTINE_AFTER + 4)
+        self._scan_failures[symbol] = count
+        if count < self.QUARANTINE_AFTER:
+            self._scan_retries[symbol] = time.monotonic() + max(.05, self.period)
+            self._scan_retries.move_to_end(symbol)
+            return
+        self._scan_retries.pop(symbol, None)
+        pause = min(self.QUARANTINE_MAX,
+                    self.QUARANTINE_FIRST * 2 ** (count - self.QUARANTINE_AFTER))
+        self.due[symbol] = max(self.due.get(symbol, 0), time.monotonic() + pause)
+
+    def quarantined_symbols(self):
+        return sorted(symbol for symbol, count in self._scan_failures.items()
+                      if count >= self.QUARANTINE_AFTER)
 
     def _retry_book(self, symbol, urgent):
         getter = getattr(self.source, 'position_orderbook', None) if urgent else None
@@ -457,6 +488,10 @@ class MarketScheduler:
                 + list(state.get("pending", {}).values())
             )
         )
+        for symbol in priority:
+            # An open position or grid is never parked as a problem coin.
+            if self._scan_failures.pop(symbol, None) is not None:
+                self.due[symbol] = 0.
         set_positions = getattr(self.source, 'set_position_symbols', None)
         if self._separate_quotes and callable(set_positions):
             set_positions(priority)
@@ -495,6 +530,8 @@ class MarketScheduler:
             'scan_paused': False,
             'entry_admission_paused': risk_mode,
             'scan_throttled': risk_mode,
+            'quarantined_symbols': sum(count >= self.QUARANTINE_AFTER
+                                       for count in self._scan_failures.values()),
         }
         # Drain finished jobs before admitting new work. Without this, an
         # already-finished future occupies a slot for a whole collect cycle.
@@ -559,10 +596,10 @@ class MarketScheduler:
                     tick = job.result()
                     if symbol in scan_set and symbol in configured_set:
                         if tick.history_error or tick.quote_error or not tick.bars:
-                            self._scan_retries[symbol] = time.monotonic() + max(.05, self.period)
-                            self._scan_retries.move_to_end(symbol)
+                            self._scan_failed(symbol, tick.quote_error or tick.history_error)
                         else:
                             self._scan_retries.pop(symbol, None)
+                            self._scan_failures.pop(symbol, None)
                     if self._separate_quotes and (symbol in priority_set or symbol in self._history_only):
                         # This plane publishes indicator inputs only. A scanner
                         # admitted just before OPEN must not emit a second book
@@ -572,8 +609,7 @@ class MarketScheduler:
                         completed.append((symbol, tick, None))
                 except Exception as exc:
                     if symbol in scan_set and symbol in configured_set:
-                        self._scan_retries[symbol] = time.monotonic() + max(.05, self.period)
-                        self._scan_retries.move_to_end(symbol)
+                        self._scan_failed(symbol, str(exc))
                     completed.append((symbol, None, exc))
                 self._history_only.discard(symbol)
             self.pool.collect()

@@ -63,12 +63,24 @@ def display_market_status(status, process, now=None):
         return 'Работает · нет свежих цен открытых позиций; новые входы приостановлены'
     current = health.get('unavailable_symbols')
     has_errors = bool(current) if isinstance(current,dict) else bool(health.get('market_errors'))
+    untradable = health.get('untradable_symbols')
+    untradable = len(untradable) if isinstance(untradable, dict) else 0
     if not has_errors:
-        untradable = health.get('untradable_symbols')
-        if isinstance(untradable, dict) and untradable:
-            return f"Работает · пропущено монет, которые не торгуются на Bybit: {len(untradable)}"
+        if untradable:
+            return f"Работает · пропущено монет, которые не торгуются на Bybit: {untradable}"
         return status
     recent = health.get("last_completed_utc")
     if type(recent) not in (int, float) or (now if now is not None else time.time()) - recent > 15:
         return "Работает · нет свежих рыночных данных"
+    # Problem coins are isolated (Anton, 2026-12-19): a few coins without
+    # data must not mark the whole bot as failing while the rest trade.
+    # Only a failure of most coins is a bot-wide market-data error.
+    failing = len(current) if isinstance(current, dict) else 0
+    configured = pressure.get('configured_symbols') if isinstance(pressure, dict) else None
+    if (isinstance(current, dict) and type(configured) is int and configured > 0
+            and failing * 2 < configured):
+        note = f"Работает · пропущено монет без данных: {failing}"
+        if untradable:
+            note += f", не торгуются на Bybit: {untradable}"
+        return note
     return "Работает · ошибки рыночных данных"

@@ -82,7 +82,7 @@ def _market_health_summary(snapshot, status, *, now=None):
         keys = ("configured_symbols", "priority_symbols", "unmarked_priority",
                 "quote_jobs", "quote_capacity", "history_jobs", "history_capacity",
                 "deferred_refreshes", "risk_jobs", "scan_paused",
-                "entry_admission_paused", "scan_throttled")
+                "entry_admission_paused", "scan_throttled", "quarantined_symbols")
         result["scheduler_pressure"] = {
             key: pressure[key] for key in keys
             if key in pressure and (type(pressure[key]) is bool or
